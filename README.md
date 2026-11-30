@@ -19,10 +19,15 @@
 ## 结构
 
 ```
-launcher.py        外壳：找端口 → 拉起后端 → 开窗口 → 退出时收尾
-build_exe.py       打包脚本（PyInstaller onedir）
-app/               上游代码，保持原样，便于整体替换升级
-docs/              官网单页（GitHub Pages，main 分支 /docs）
+launcher.py          外壳：找端口 → 拉起后端 → 开窗口 → 退出时收尾
+build_exe.py         打包脚本（PyInstaller onedir）
+app/                 上游代码，保持原样，便于整体替换升级
+docs/                官网与更新日志（GitHub Pages，main 分支 /docs）
+tools/sync_upstream.py  检查上游发版 → 同步 → 重建 → 打包 → 发 Release
+tools/build_changelog.py  把 app/CHANGELOG.md 渲染成 docs/changelog.html
+tools/gh.py          GitHub API 薄封装（直连优先，镜像兜底）
+upstream.txt         app/ 当前基于的上游 tag
+version.txt          本客户端的版本号
 ```
 
 `launcher.py` 打包后还是一个双角色程序：
@@ -31,6 +36,19 @@ docs/              官网单页（GitHub Pages，main 分支 /docs）
 - `ReplayRadio.exe --serve --port N --no-browser` → 后端宿主，用内嵌解释器 `runpy` 执行 `app/tools/serve.py`
 
 这样分发时用户机器上不需要装 Python，也不需要两个 EXE。
+
+## 跟随上游
+
+上游发版频繁，手动同步容易漏。仓库自带一条龙：
+
+```bash
+python tools/sync_upstream.py --check   # 有新版时退出码 10，输出 UPSTREAM_UPDATE vX.Y.Z
+python tools/sync_upstream.py --apply   # 同步 + 升版本 + 重建 + 打包 + 冒烟 + 提交 + 推 tag + 发 Release
+```
+
+`--apply` 的每一步都可失败即止：打包或冒烟不过就不提交，推送失败就停在本地提交并报错，不会发出一个跑不起来的版本。工作区有未提交改动时会直接拒绝执行。
+
+更新日志页：<https://ooohhhxxx.github.io/replayradio-client/changelog.html>，由 `--apply` 时自动重建。
 
 ## 构建
 
