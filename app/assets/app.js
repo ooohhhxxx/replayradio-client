@@ -1737,6 +1737,16 @@
   /* 本次**页面加载**对应的板块。⚠️ 不能用 ST：切板块时 applyStationSet 会先把 ST 改掉，
      220ms 后才 reload —— 中间的 pagehide 存进度就会把旧板块的位置写到新板块的键上。 */
   var progressSid = null;
+  /* 每板块音量/静音：`xl_vol_<板块 id>` → {v: 0~1, muted: bool}。
+     刷新页面（切板块也是整页重载）要接着上次的音量，而不是回到「默认静音 / 100%」。
+     ⚠️ 回写开关 volReady 是必须的：applyPlayer 会按 state.muted（默认静音）写一次
+     player.muted，那次 volumechange 若在 boot 读存档**之前**落盘，就会把默认值
+     盖到存档上 —— 刷新几次之后音量就「自己变回去了」。 */
+  var KEY_VOL = 'xl_vol_';
+  var volReady = false;
+  /* 临时静音：浏览器拦下「带声音的自动播放」时，先静音把画面放出来，
+     这一次静音**不写存档**（否则用户重启软件后声音又没了）。 */
+  var volQuiet = false;
 
   var store = {
     get: function (k, d) {
@@ -1749,6 +1759,54 @@
       try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 隐私模式等，忽略 */ }
     }
   };
+
+  /* 音量存档：键随板块走（与播放进度同一口径，`progressSid` 优先于 ST）。 */
+  function volKeyNow() {
+    return KEY_VOL + (progressSid || ST);
+  }
+
+  function volDefaults() {
+    return { v: 1, muted: !!state.mutedDefault };
+  }
+
+  /* 读存档。任何异常数据都要能兜底：不是对象 / v 不是数字 / 越界 / muted 缺失。 */
+  function volSaved() {
+    var d = store.get(volKeyNow(), null);
+    if (!d || typeof d !== 'object') return null;
+    var v = Number(d.v);
+    // v 根本读不懂 = 这份存档不可信（写坏了 / 别的版本写的）：整份丢弃，回默认值，
+    // 别只修一半（只修 v 会留下一个「满音量但不静音」的怪状态）。
+    if (!isFinite(v)) return null;
+    v = Math.min(1, Math.max(0, v));
+    // 老数据可能只有 v：0 音量本来就是静音，别读成「音量为 0 但没静音」这种矛盾态
+    var m = (typeof d.muted === 'boolean') ? d.muted : (v === 0);
+    return { v: v, muted: m };
+  }
+
+  /* 音量状态的**唯一落点**：存档（没有就用默认值）→ <video> + state + 三处滑杆。
+     ⚠️ 必须同时回写 `state.muted`，不能只改元素：`startLive()`/`applyPlayer()` 都按
+     state.muted 重新贴一次静音，state 落后一步的结果就是「拖过音量、切回直播间又没声」。
+     ⚠️ 这里是「元素 → state」同步，`volPersist()` 是「元素 → 存档」，两者都不能省。 */
+  function volRestore() {
+    var s = volSaved() || volDefaults();
+    if (!el.player) return s;
+    if (el.player.volume !== s.v) el.player.volume = s.v;
+    if (el.player.muted !== s.muted) el.player.muted = s.muted;
+    state.muted = s.muted;
+    if (el.ctrlVol) el.ctrlVol.value = s.muted ? 0 : s.v;
+    if (el.setVol) el.setVol.value = s.muted ? 0 : s.v;
+    return s;
+  }
+
+  function volPersist() {
+    if (!el.player) return;
+    state.muted = !!el.player.muted;      // 元素是事实来源：拖控制条也要让 state 跟上
+    if (!volReady || volQuiet) return;    // 存档未读 / 自动播放被拦时的临时静音，都不写
+    store.set(volKeyNow(), {
+      v: Math.round((el.player.volume || 0) * 100) / 100,
+      muted: !!el.player.muted
+    });
+  }
 
   var state = {
     all: [],
@@ -3044,12 +3102,24 @@
         if (state.view === 'broadcast') loadLiveInfo();
       }, 8000);
     });
-    el.player.muted = state.muted;
+    /* 音量/静音按存档恢复，不要直接用 state.muted：
+       拖过控制条之后 state 可能还没跟上（见 volPersist 注释），
+       一重开流就把声音又关掉 —— 用户看到的就是「刷新开播状态后音量被重置」。 */
+    volRestore();
     // play() 返回的是 promise：浏览器要求用户手势、或在解析完成前又被 pause 打断时，
     // 拒绝是异步发生的，try/catch 抓不到，会变成控制台里的未处理拒绝。
     try {
       var p = livePlayer.play();
-      if (p && typeof p.catch === 'function') p.catch(function () { /* 等用户手势 */ });
+      if (p && typeof p.catch === 'function') p.catch(function () {
+        /* 刷新后没有用户手势，浏览器会拦「带声音的自动播放」。
+           这时先静音把画面放出来（这次静音不写存档），点了播放/「进入直播」就有声音；
+           否则整个直播间会停在第一帧上，看起来像打不开。 */
+        if (!el.player.muted) {
+          volQuiet = true;
+          try { el.player.muted = true; } finally { volQuiet = false; }
+          try { livePlayer.play(); } catch (e2) { /* 还是不行就等用户点 */ }
+        }
+      });
     } catch (e) { /* 浏览器可能要求用户手势 */ }
   }
 
@@ -3406,7 +3476,8 @@
     function send(msg) {
       if (busy) return Promise.resolve();
       // 传参时用参数（常用弹幕一键发送走这条路，不经过输入框），不传时取输入框
-      if (msg === undefined) msg = input ? input.value : '';
+      var fromInput = (msg === undefined);
+      if (fromInput) msg = input ? input.value : '';
       msg = String(msg).trim();
       if (!msg) { setResult('先输入弹幕内容'); return Promise.resolve(); }
       busy = true;
@@ -3418,6 +3489,14 @@
         .then(function (d) {
           setResult(d.error ? d.error
             : (d.code === 0 ? '已发送 ✓' : 'B 站返回：' + (d.message || d.code)));
+          /* 发送成功才清空输入框（用户 2026-11-28 要求）：
+             · 只在内容取自输入框时清 —— 常用弹幕/表情是另一条路，别把用户正在写的字冲掉；
+             · 失败时保留原文，用户可以直接重试，不用重打一遍；
+             · 清空后把焦点留在输入框，方便连着发。 */
+          if (d && d.code === 0 && fromInput && input) {
+            input.value = '';
+            try { input.focus(); } catch (e) { /* 忽略 */ }
+          }
           return d;
         })
         .catch(function () { setResult('发送失败，请重试'); })
@@ -7708,7 +7787,9 @@
       else el.player.pause();
     });
     el.ctrlVol.addEventListener('input', function () {
-      if (!el.player || !el.player.src) return;
+      /* 不再要求已经有 src：直播间未开播 / 换流的那几秒里拖音量也该生效并记住，
+         以前这里直接 return，用户会以为「调了没用」。 */
+      if (!el.player) return;
       el.player.volume = parseFloat(this.value);
       el.player.muted = el.player.volume === 0;
     });
@@ -7941,6 +8022,10 @@
     });
     el.player.addEventListener('volumechange', function () {
       el.ctrlVol.value = el.player.muted ? 0 : el.player.volume;
+      volPersist();          // 存档按板块走，刷新后接着上次的音量
+      /* 元素变了，state 与「进入直播 / 声音已开启」的文案都要跟上。
+         走 volPersist 已经把 state 同步了，这里补 UI。 */
+      if (el.btnMutedef) syncSound();
     });
     el.player.addEventListener('loadedmetadata', function () {
       if (isFinite(el.player.duration)) el.ctrlDur.textContent = fmtClock(el.player.duration);
@@ -7977,6 +8062,24 @@
     el.player.addEventListener('ended', boundaryCheck);
 
     el.ctrlVol.value = el.player.muted ? 0 : el.player.volume;
+
+    /* 原生控件一律关死：播放器有自己那套控制条（#pv-ctrl），Chrome 的原生控件一旦
+       被打开（右键菜单的「显示控件」、某些浏览器扩展、或未来的某段代码顺手写了
+       `controls = true`），画面底部就会再画一条「时间 / 音量 / 全屏」，和我们的条
+       上下叠着 —— 用户看到的就是「功能栏莫名其妙多出来一条」（2026-11-29 反馈）。
+       这条属性不受我们控制，所以监听它、改回来；CSS 那边还有一层兜底（见 style.css
+       的 `#player::-webkit-media-controls`），两层都不依赖对方。 */
+    el.player.controls = false;
+    try {
+      el.player.removeAttribute('controls');
+      new MutationObserver(function () {
+        if (el.player.controls || el.player.hasAttribute('controls')) {
+          el.player.removeAttribute('controls');
+          el.player.controls = false;
+        }
+      }).observe(el.player, { attributes: true, attributeFilter: ['controls'] });
+    } catch (e) { /* 老浏览器没有 MutationObserver：CSS 那条照常生效 */ }
+
     el.btnQpClose.addEventListener('click', function () { toggleQuality(false); });
     var chaptersClose = document.getElementById('chapters-close');
     if (chaptersClose) chaptersClose.addEventListener('click', function () { toggleChapters(false); });
@@ -8509,6 +8612,10 @@
     state.all = data.programs || [];
     state.meta = data.meta || {};
     state.muted = state.mutedDefault;
+    /* 这个板块上次的音量/静音优先于「默认静音」：刷新页面（或切走再切回来）不该
+       把用户拖好的音量打回默认。没有存档才用默认值 —— 首次进入的行为不变。 */
+    volRestore();
+    volReady = true;
     // 调试出口：排节目的坑（换段漂移、豁免失效……）全在这些状态里，光看界面看不出来。
     // 只读地看一眼（不要从外部改），省得每次都靠猜。
     window.__STATE = state;
@@ -9606,6 +9713,7 @@
   var UPD_KEY = 'xl_update_snooze';
   var updInfo = null;
   var updBusy = false;
+  var updBusyAt = 0;         // 「立即更新」卡住的时间戳，见 updDownload 的超时自愈
 
   function updSnooze(v) {
     try {
@@ -9759,7 +9867,10 @@
     /* force=true 只用于用户主动点「检查更新 / 更新」：
        「稍后」「24 小时内」「永久」抑制的是启动时的**自动弹出**，不拦手动请求。 */
     if (!d || !d.available) return;
-    if (updBusy) return;
+    /* 忙碌中不重复弹（会打断正在下载的进度）；但忙碌超过 2 分钟就当它已经失效 ——
+       否则一次下载异常会把「更新」这条路永久堵死（按钮点了没反应）。 */
+    if (updBusy && Date.now() - updBusyAt < 120000) return;
+    if (updBusy) updBusy = false;
     if (!force && (updSuppressed() || updDismissedInSession(d.latest))) return;
     var m = document.getElementById('upd-mask');
     if (!m) return;
@@ -9773,12 +9884,15 @@
     updRenderAnnounce(d);
     var st = document.getElementById('upd-state');
     if (st) st.textContent = '';
+    var pg = document.getElementById('upd-page');
+    if (pg) pg.hidden = true;         // 新一轮提示：先把上一轮的「打开下载页」收起来
     m.hidden = false;
   }
 
   function updCheck(manual) {
-    if (updBusy) return Promise.resolve(null);
+    if (updBusy && Date.now() - updBusyAt < 120000) return Promise.resolve(null);
     updBusy = true;
+    updBusyAt = Date.now();
     if (manual) updSetState('正在检查更新…');
     return fetch('/api/update/check').then(function (r) { return r.json(); }).then(function (d) {
       updBusy = false;
@@ -9809,8 +9923,16 @@
   }
 
   function updDownload() {
-    if (!updInfo || updBusy) return;
+    /* ⚠️ 两个「按钮点了没反应」的成因（用户 2026-11-28 反馈「更新按钮无法点击」）：
+       ① 上一次下载失败后 updBusy 卡在 true（例如状态轮询那个 fetch 挂了），
+          后续点击全部走这里的第一行直接 return —— 看起来就是按钮坏了；
+       ② 下载本身挂了（证书校验失败等），失败文案里写着「可打开下载页手动更新」，
+          而弹窗里根本没有那个入口，用户只能自己去翻 Release 页。
+       所以：忙碌超 2 分钟视为失效可重试，失败时把「打开下载页」按钮亮出来。 */
+    if (!updInfo) return;
+    if (updBusy && Date.now() - updBusyAt < 120000) return;
     updBusy = true;
+    updBusyAt = Date.now();
     var s = document.getElementById('upd-state');
     if (s) s.textContent = '正在下载 v' + updInfo.latest + '…';
     fetch('/api/update/download', {
@@ -9819,9 +9941,7 @@
                             size: updInfo.size, sha256: updInfo.sha256})
     }).then(function (r) { return r.json(); }).then(function (d) {
       if (!d.ok) {
-        updBusy = false;
-        if (s) s.textContent = '下载失败：' + (d.error || '未知错误')
-          + '。可打开下载页手动更新。';
+        updFail('下载失败：' + (d.error || '未知错误'));
         return;
       }
       var t0 = Date.now();
@@ -9834,33 +9954,38 @@
             if (s) s.textContent = '下载完成，正在替换并重启…';
             fetch('/api/update/apply', {method: 'POST'}).then(function (r) { return r.json(); })
               .then(function (a) {
-                if (!a.ok) {
-                  updBusy = false;
-                  if (s) s.textContent = '无法自动替换：' + (a.error || '未知错误')
-                    + '。请打开下载页手动更新。';
-                }
+                if (!a.ok) updFail('无法自动替换：' + (a.error || '未知错误'));
               }).catch(function () {
-                updBusy = false;
-                if (s) s.textContent = '替换失败，请打开下载页手动更新。';
+                updFail('替换失败');
               });
           } else if (st.stage === 'error' || st.stage === 'applying') {
             clearInterval(timer);
-            updBusy = false;
-            if (s) s.textContent = st.stage === 'error'
-              ? ('下载失败：' + (st.error || '未知错误') + '。请打开下载页手动更新。')
-              : '正在替换并重启…';
+            if (st.stage === 'error') {
+              updFail('下载失败：' + (st.error || '未知错误'));
+            } else {
+              updBusy = false;
+              if (s) s.textContent = '正在替换并重启…';
+            }
           }
           if (Date.now() - t0 > 600000) {
             clearInterval(timer);
-            updBusy = false;
-            if (s) s.textContent = '下载超时，请打开下载页手动更新。';
+            updFail('下载超时');
           }
         }).catch(function () { /* 服务可能在替换时退出，忽略 */ });
       }, 1000);
     }).catch(function () {
-      updBusy = false;
-      if (s) s.textContent = '下载失败：网络不可达。可打开下载页手动更新。';
+      updFail('下载失败：网络不可达');
     });
+  }
+
+  /* 自动更新走不通（证书校验失败 / 替换失败 / 网络不通）：把「打开下载页」摆到手边。
+     用户点它就用浏览器打开 Release 页，不再需要自己去搜链接。 */
+  function updFail(msg) {
+    updBusy = false;
+    var s = document.getElementById('upd-state');
+    if (s) s.textContent = msg + '。可以点「打开下载页」自己下载，替换掉现在的 EXE 即可。';
+    var pg = document.getElementById('upd-page');
+    if (pg) pg.hidden = false;
   }
 
   /* ---------------- 反馈与错误上报 ----------------
@@ -10187,6 +10312,12 @@
     updFillVersion();
     var go = document.getElementById('upd-go');
     if (go) go.addEventListener('click', updDownload);
+    /* 自动更新失败时的出口：直接开 Release 页，省得用户自己去翻链接 */
+    var pg = document.getElementById('upd-page');
+    if (pg) pg.addEventListener('click', function () {
+      var u = (updInfo && updInfo.page) || 'https://github.com/DcC176/replay-radio/releases/latest';
+      try { window.open(u, '_blank', 'noopener'); } catch (e) { location.href = u; }
+    });
     [[('upd-later'), 0], [('upd-24h'), 24 * 3600 * 1000]]
       .forEach(function (pair) {
         var b = document.getElementById(pair[0]);
@@ -11355,6 +11486,47 @@
     }).join('');
   }
 
+  /* 每一路的音量存档：`xl_msvol` → {格子 data-id: 0~100}。
+
+     ⚠️ 为什么必须落盘 + 建格子时回填（用户 2026-11-28 反馈「调好音量，点刷新开播状态
+     或刷新网页就归零」）：`msBarHtml()` 给滑杆写死 `value="0"`、`<video muted>`，
+     而「刷新开播状态 / 刷新网页」都会 multiTeardown() 把整墙格子销毁重建 ——
+     新格子的音量天然是 0，之前调的那一档没有任何地方记得。
+     键用格子的 data-id（板块 = 主播 id、关注 = mid），与画质/流的路由键一致。 */
+  var KEY_MSVOL = 'xl_msvol';
+
+  function msVolMap() {
+    var d = store.get(KEY_MSVOL, null);
+    return (d && typeof d === 'object' && !Array.isArray(d)) ? d : {};
+  }
+
+  function msVolGet(id) {
+    var n = Number(msVolMap()[id]);
+    /* 读不懂 / 越界 → 一律当「没设过」= 静音。
+       这里**不**像播放器那样截到边界：监控墙的基线是静音，一个坏值若被截成 100
+       就是刷新后突然满音量放出来，比没声音更糟。 */
+    if (!isFinite(n) || n < 0 || n > 100) return 0;
+    return Math.round(n);
+  }
+
+  function msVolSave(id, pct) {
+    if (!id) return;
+    var m = msVolMap();
+    m[id] = Math.min(100, Math.max(0, Math.round(Number(pct) || 0)));
+    store.set(KEY_MSVOL, m);
+  }
+
+  /* 把存档回填到这一格：滑杆位置 + <video>.volume/.muted。
+     建格子、单路重连、看门狗重连都会走到 startMultiCell，在那里调一次即可。 */
+  function msVolApply(cell) {
+    if (!cell) return;
+    var pct = msVolGet(cell.getAttribute('data-id') || '');
+    var s = cell.querySelector('.ms-vol');
+    var v = cell.querySelector('video');
+    if (s) s.value = String(pct);
+    if (v) { v.volume = pct / 100; v.muted = pct === 0; }
+  }
+
   /* 格子底栏（两个来源共用）：名字 + 状态 + 单路画质 + 音量 + 独奏/全屏/聚焦。
      参照 DD_Monitor：每一路都能独立调音量与画质，而不是只有全局档。
      末尾的 .ms-h* 是「自由」布局下的拖动/缩放手柄，别的布局里由 CSS 藏起来。 */
@@ -11427,6 +11599,9 @@
     cell._s = s;                         // 单路画质/音量控件要按格重启，把数据挂在格子上
     cell._src = src;
     applyCellChat(cell);
+    /* 音量回填必须在这里：新建的格子是 `muted` + 滑杆 0，不读存档就等于把用户调好的
+       音量清零（刷新开播状态 / 刷新网页都会重建格子）；单路重连也走这条路。 */
+    msVolApply(cell);
     /* 代次：同一个格子可能被重启多次（换画质、点卡片重连、看门狗重连），
        每次重启都挂一只看门狗 —— 旧的那只必须能认出自己过期了，
        否则几只狗同时咬同一格，会各自销毁对方刚建好的 player。 */
@@ -11500,7 +11675,15 @@
       p.load();
       try {
         var pr = p.play();
-        if (pr && typeof pr.catch === 'function') pr.catch(function () { /* 等用户手势 */ });
+        if (pr && typeof pr.catch === 'function') pr.catch(function () {
+          /* 刷新后没有用户手势：浏览器会拦下「带声音的自动播放」（存档里音量 > 0 时）。
+             先静音把画面放出来，滑杆与存档都保持原样 —— 用户碰一下滑杆就恢复声音；
+             不这么做的话，整格会停在「还没开始」并被看门狗判成卡死。 */
+          if (!video.muted) {
+            video.muted = true;
+            try { p.play(); } catch (e2) { /* 还是不行就等用户点 */ }
+          }
+        });
       } catch (e) { /* 浏览器可能要求手势 */ }
       p.on(mpegts.Events.ERROR, function () {
         try { p.destroy(); } catch (e) { /* 已销毁 */ }
@@ -11817,6 +12000,8 @@
         v.volume = e.target.value / 100;
         v.muted = e.target.value === '0';
       }
+      // 立刻落盘：刷新开播状态 / 刷新网页都会重建格子，不记下来就归零
+      if (cell) msVolSave(cell.getAttribute('data-id'), e.target.value);
     });
     grid.addEventListener('change', function (e) {
       if (!e.target.classList || !e.target.classList.contains('ms-qn')) return;
@@ -12680,9 +12865,12 @@
 
   function mfExtraItem(s) {
     var on = multiFollowOn[s.mid] ? ' on' : '';
+    /* 上游偶尔只给 mid（房间刚开播 / 风控降级），昵称和头像可能一起空着。
+       名字与头像占位都走同一个 showName，别再出现「有名字的行、头像是问号」的错位。 */
+    var showName = s.uname || s.name || s.mid || '';
     var img = s.face
-      ? faceHtml(s.face, 'mf-face', s.uname || s.name)
-      : '<span class="mf-face mf-noface">' + esc(String(s.uname || s.name || '?').charAt(0)) + '</span>';
+      ? faceHtml(s.face, 'mf-face', showName)
+      : '<span class="mf-face mf-noface">' + esc(String(showName || '?').charAt(0)) + '</span>';
     return '<div class="mf-item' + on + '" data-mid="' + esc(s.mid) + '">' + img
       + '<div class="mf-meta"><div class="mf-name"><span class="mf-nm">'
       + esc(s.uname || s.name || s.mid) + '</span>'
@@ -13619,11 +13807,13 @@
     var on = multiFollowOn[s.mid] ? ' on' : '';
     /* 头像统一走 faceHtml：取不到图时由 bindFaceFallback 换成首字母占位。
        （原来是裸 <img>，/api/img 一失败就只剩一个灰圆圈，也不报错。） */
+    /* 上游偶尔只给标题不给昵称：用标题兜底，别渲染出一行空白名字。 */
+    var showName = s.uname || s.name || ('主播 ' + s.mid);
     var img = s.face
-      ? faceHtml(s.face, 'mf-face', s.uname)
-      : '<span class="mf-face mf-noface">' + esc(String(s.uname || '?').charAt(0)) + '</span>';
+      ? faceHtml(s.face, 'mf-face', showName)
+      : '<span class="mf-face mf-noface">' + esc(String(showName).charAt(0)) + '</span>';
     return '<div class="mf-item' + on + '" data-mid="' + esc(s.mid) + '">' + img
-      + '<div class="mf-meta"><div class="mf-name"><span class="mf-nm">' + esc(s.uname) + '</span>'
+      + '<div class="mf-meta"><div class="mf-name"><span class="mf-nm">' + esc(showName) + '</span>'
       + '<span class="mf-live">LIVE</span></div>'
       + '<div class="mf-title" title="' + esc(s.title) + '">' + esc(s.title || '直播中') + '</div></div>'
       + '<div class="mf-pop">' + fmtNum(s.online || 0)
@@ -14753,17 +14943,44 @@
       + ' data-ph="' + esc(ch) + '" data-phcls="' + esc(ph) + '">';
   }
 
-  /* 给 root 里所有由 faceHtml 生成的 <img> 绑失败兜底（换成首字母占位，不留破图图标）。 */
+  /* 给 root 里所有由 faceHtml 生成的 <img> 绑失败兜底（换成首字母占位，不留破图图标）。
+
+     ⚠️ 两类失效都会让头像「偶尔凭空消失」（用户 2026-11-28 反馈），这里一并处理：
+     ① **事件竞态**：图片可能在 bindFaceFallback 之前就已经失败（从缓存直接失败、
+        /api/img 返回 502），error 事件早结束了，再挂监听永远等不到 → 先查
+        `complete && naturalWidth === 0`，已经失败的也走同一条重试链路。
+     ② **一次失败就定死**：上游图床偶发抽风（CDN 抖动 / 本机代理掉了）不该直接
+        降级成字母块。先带 `_r=` 重新请求两次（1.2s / 3s），仍失败才换占位。
+     重试用的 `_r` 只是给浏览器换一个缓存键：/api/img 只认 `u` 参数。 */
   function bindFaceFallback(root) {
     if (!root) return;
-    Array.prototype.forEach.call(root.querySelectorAll('img[data-phcls]'), function (im) {
-      im.addEventListener('error', function () {
-        var sp = document.createElement('span');
-        sp.className = im.getAttribute('data-phcls');
-        sp.textContent = im.getAttribute('data-ph') || '?';
-        if (im.parentNode) im.parentNode.replaceChild(sp, im);
-      });
-    });
+    function fallback(im) {
+      var sp = document.createElement('span');
+      sp.className = im.getAttribute('data-phcls');
+      sp.textContent = im.getAttribute('data-ph') || '?';
+      if (im.parentNode) im.parentNode.replaceChild(sp, im);
+    }
+    function watch(im) {
+      if (!im || im.getAttribute('data-phwatch')) return;   // 同一张图只挂一次
+      im.setAttribute('data-phwatch', '1');
+      var left = 2;
+      function onErr() {
+        if (!im.parentNode) return;
+        if (left <= 0) { fallback(im); return; }
+        var wait = left === 2 ? 1200 : 3000;
+        setTimeout(function () {
+          if (!im.parentNode) return;
+          var u = im.getAttribute('src') || '';
+          if (!u) { fallback(im); return; }
+          left -= 1;
+          im.setAttribute('src', u + (u.indexOf('?') >= 0 ? '&' : '?') + '_r=' + left);
+        }, wait);
+      }
+      im.addEventListener('error', onErr);
+      // 挂监听时已经失败过（没有 error 可等了）：直接进入重试，别停在破图/空圈上
+      if (im.complete && im.naturalWidth === 0) onErr();
+    }
+    Array.prototype.forEach.call(root.querySelectorAll('img[data-phcls]'), watch);
   }
 
   function renderDynamic() {
