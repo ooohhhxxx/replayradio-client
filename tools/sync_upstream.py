@@ -235,7 +235,17 @@ def publish(version, new_tag, zip_path, body, upstream_tag) -> None:
     print("资产:", res.get("browser_download_url"))
 
 
+def ensure_clean() -> None:
+    """工作区脏的时候不同步：--apply 会 git add -A，容易把用户没写完的改动一起提交。"""
+    p = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    dirty = [ln for ln in (p.stdout or "").splitlines() if ln.strip()]
+    if dirty:
+        raise SystemExit("工作区有未提交的改动，先处理再同步：\n  " + "\n  ".join(dirty[:10]))
+
+
 def apply() -> int:
+    ensure_clean()
     tag, _ = upstream_latest()
     if not tag:
         raise SystemExit("拿不到上游最新版本")
@@ -287,6 +297,11 @@ def apply() -> int:
 
 
 if __name__ == "__main__":
+    try:
+        # 子进程（打包、changelog）的输出会插到前面去，父进程 print 不缓冲才对得上顺序
+        sys.stdout.reconfigure(line_buffering=True)
+    except AttributeError:
+        pass
     mode = sys.argv[1] if len(sys.argv) > 1 else "--check"
     if mode == "--check":
         sys.exit(check())
