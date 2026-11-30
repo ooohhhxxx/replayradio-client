@@ -51,9 +51,30 @@ def find_ffmpeg() -> str:
         return ""
 
 
+def archive_prev():
+    """把上一次的产物挪走。
+
+    PyInstaller 覆盖 --onedir 产物时会先递归删除目标目录（这里 90 个文件），
+    在带批量删除保护的环境里会被直接中断，留下半残的 dist。挪走比删更稳，
+    也顺便留了一份可回滚的旧版本。
+    """
+    dist = BUILD / "dist" / "ReplayRadio"
+    if not dist.exists():
+        return
+    arch = BUILD / "archive"
+    arch.mkdir(parents=True, exist_ok=True)
+    dst = arch / f"ReplayRadio-{time.strftime('%Y%m%d-%H%M%S')}"
+    try:
+        dist.rename(dst)
+        print(f"旧产物已归档到 build/archive/{dst.name}（可随时删）")
+    except OSError as e:
+        print(f"！旧产物移不走：{e}；打包可能因删除保护失败")
+
+
 def main():
     check()
     ver = stage_version()
+    archive_prev()
 
     args = [
         sys.executable, "-m", "PyInstaller",
