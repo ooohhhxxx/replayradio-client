@@ -7,3 +7,4 @@ dist/
 *.log
 _shot.png
 vendor/
+.workbuddy/
