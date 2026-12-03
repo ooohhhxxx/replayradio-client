@@ -2670,6 +2670,93 @@
     markPlayingRow(seg.bvid);
   }
 
+  /* ---------------------------------------------------------- 分P 选择（v1.9.46）
+
+     回放有三种「分P」来源：频道页主播放器、播放页的音乐模式（同一支视频、另一套控制条）、
+     以及节目单。这里只做**同一个面板**，两个入口都指向它：
+       · `#btn-parts` 在播放器控制条上（频道页可见）
+       · `#mv-parts` 在播放页 mv 控制条上（音乐模式会把 .pv-ctrl 整条隐藏，所以必须有第二个入口）
+     面板本身挂在 `#player-box` 上，两种模式都能弹出来。 */
+  function partsNow() {
+    var segs = state.cycle && state.cycle.segments;
+    var seg = (segs && state.segIndex >= 0) ? segs[state.segIndex] : null;
+    if (!seg || !seg.program) return null;
+    var parts = seg.program.parts || [];
+    if (parts.length < 2) return null;          // 单P 视频不给按钮，免得占地方
+    return { seg: seg, parts: parts, page: seg.page };
+  }
+
+  function partsRender() {
+    var cur = partsNow();
+    var wrap = document.getElementById('parts-wrap');
+    var mv = document.getElementById('mv-parts');
+    var panel = document.getElementById('parts-panel');
+    var list = document.getElementById('parts-list');
+    var btn = document.getElementById('btn-parts');
+    var show = !!cur && state.view !== 'broadcast';
+    if (wrap) wrap.hidden = !show;
+    if (mv) mv.hidden = !show;
+    if (!show) {
+      if (panel) panel.hidden = true;
+      return;
+    }
+    var label = '分P ' + cur.page + '/' + cur.parts.length;
+    if (btn) btn.textContent = label;
+    if (mv) mv.textContent = label;
+    // ⚠️ 不要用 `!panel.hidden` 当条件：partsToggle 会先渲染再显示，
+    //    那时面板还是 hidden 的，列表就永远是空的（v1.9.46 首版就踩了）。
+    if (list) {
+      list.innerHTML = cur.parts.map(function (p) {
+        var on = Number(p.page) === Number(cur.page);
+        return '<li><button type="button" class="qn-item' + (on ? ' on' : '')
+          + '" data-part-cid="' + esc(p.cid) + '"' + (on ? ' aria-current="true"' : '') + '>'
+          + '<span>第 ' + esc(p.page) + ' 集 · ' + esc(p.part) + '</span>'
+          + '<em>' + fmtClock(p.duration) + '</em></button></li>';
+      }).join('');
+      var onEl = list.querySelector('.qn-item.on');
+      if (onEl && onEl.scrollIntoView) onEl.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function partsToggle(force) {
+    var panel = document.getElementById('parts-panel');
+    if (!panel || !partsNow()) return;
+    var want = (force === undefined) ? panel.hidden : !!force;
+    if (want) partsRender();
+    panel.hidden = !want;
+    ['btn-parts', 'mv-parts'].forEach(function (id) {
+      var b = document.getElementById(id);
+      if (b) b.setAttribute('aria-expanded', String(want));
+    });
+  }
+
+  /* 切分P = 把播放锚点挪到该分P 的开头（playFrom 会重算 drift 并强制重取流）。 */
+  function playPart(cid) {
+    if (!playFrom(cid, 0)) {
+      pvToast('这个分P 不在当前筛选里，换成「整个循环」再试');
+      return;
+    }
+    partsToggle(false);
+  }
+
+  function bindParts() {
+    var b1 = document.getElementById('btn-parts');
+    if (b1) b1.addEventListener('click', function (e) { e.stopPropagation(); partsToggle(); });
+    var b2 = document.getElementById('mv-parts');
+    if (b2) b2.addEventListener('click', function (e) { e.stopPropagation(); partsToggle(); });
+    var list = document.getElementById('parts-list');
+    if (list) list.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-part-cid]') : null;
+      if (b) playPart(b.getAttribute('data-part-cid'));
+    });
+    document.addEventListener('click', function (e) {
+      var panel = document.getElementById('parts-panel');
+      if (!panel || panel.hidden) return;
+      if (e.target.closest && e.target.closest('#parts-panel, #btn-parts, #mv-parts')) return;
+      partsToggle(false);
+    });
+  }
+
   function paintNowPlaying(seg, offset) {
     var p = seg.program;
     el.npCat.textContent = p.category + ' · ' + p.date;
@@ -2688,6 +2775,7 @@
     renderNext(seg);
     renderChapters();
     renderUpNext();
+    partsRender();                 // 分P 按钮文案 + 面板选中态跟着当前段走
     state.chapKey = seg.bvid + '#' + seg.page + '#' + chapterIndexNow();
   }
 
@@ -4893,6 +4981,9 @@
     }
     state.view = name;
     syncDocTitle();               // 标签页标题跟着当前板块名走
+    /* 分P 入口按视图显隐（直播间没有分P）：paintNowPlaying 只在换段时跑，
+       切板块不会触发，这里补一次，免得从录播切到直播间还留着一个按钮。 */
+    partsRender();
     if (prev !== name) {
       // 两列宽度在这 260ms 里平滑过渡（主站侧栏 404px ↔ 非直播 288px），
       // 只在切页这一下开 transition —— 常驻的话拖窗口会变得迟钝。
@@ -6151,6 +6242,7 @@
       try {
         new QRCode(el.loginQr, {
           text: d.url, width: 152, height: 152,
+          colorDark: '#000000', colorLight: '#ffffff',   // 深色主题下必须显式给白底
           correctLevel: QRCode.CorrectLevel.M
         });
       } catch (e) {
@@ -6621,7 +6713,9 @@
       return '<div class="rc-file"><span class="nm" title="' + esc(x.file) + '">'
         + esc(x.file) + '</span><span class="sz">' + rcSize(x.size) + '</span>'
         + '<span class="tm">' + esc(rcStamp(x.mtime)) + '</span>'
-        + '<span class="op"><button class="rc-mini" type="button" data-reveal="'
+        + '<span class="op"><button class="rc-mini" type="button" data-replay="'
+        + esc(x.file) + '">回放</button>'
+        + '<button class="rc-mini" type="button" data-reveal="'
         + esc(x.path || '') + '">定位</button></span></div>';
     }).join('');
   }
@@ -7061,22 +7155,20 @@
     });
     if (el.rcFiles) {
       el.rcFiles.addEventListener('click', function (e) {
+        var rpBtn = e.target.closest ? e.target.closest('[data-replay]') : null;
+        if (rpBtn) { rpOpen(rpBtn.getAttribute('data-replay')); return; }
         var b = e.target.closest ? e.target.closest('[data-reveal]') : null;
         if (!b) return;
         rcPost('/api/recorder/reveal', { path: b.getAttribute('data-reveal') });
       });
     }
     if (el.rcPick) el.rcPick.addEventListener('click', function () {
-      fetch('/api/recorder/pick', { method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: '{}' })
-        .then(function (r) { return r.json(); })
-        .then(function (d) {
-          if (d && d.dir) {
-            if (el.rcDir) el.rcDir.value = d.dir;
-            rcSaveSettings({ dir: d.dir }, 'dir');
-          }
-        }).catch(function (e) { pvToast('选目录失败：' + e); });
+      /* 走网页内的目录选择器（见 fsOpen 的注释：原生对话框在工作线程里弹不出来）。
+         选完才写回输入框并保存，取消则什么都不变。 */
+      fsOpen((el.rcDir && el.rcDir.value) || '', function (p) {
+        if (el.rcDir) el.rcDir.value = p;
+        rcSaveSettings({ dir: p }, 'dir');
+      });
     });
   }
 
@@ -7300,19 +7392,12 @@
   function pickClipDir() {
     var inp = document.getElementById('clip-dir');
     if (!inp) return;
-    clipNote('请在弹窗里选择保存位置…');
-    postJSON('/api/clip/pick', { initial: inp.value || '' }).then(function (d) {
-      if (d && d.dir) {
-        inp.value = d.dir;
-        store.set('xl_clip_dir', d.dir);
-        clipNote('');
-      } else if (d && d.error) {
-        clipNote(d.error + '（可直接在上面的输入框里输入路径）');
-        inp.focus();
-      } else {
-        clipNote('已取消');
-      }
-    }).catch(function () { clipNote('打开文件夹选择器失败，请直接输入路径'); });
+    clipNote('');
+    fsOpen(inp.value || '', function (p) {
+      inp.value = p;
+      store.set('xl_clip_dir', p);
+      clipNote('');
+    });
   }
 
   function saveClips() {
@@ -8081,6 +8166,7 @@
     } catch (e) { /* 老浏览器没有 MutationObserver：CSS 那条照常生效 */ }
 
     el.btnQpClose.addEventListener('click', function () { toggleQuality(false); });
+    bindParts();
     var chaptersClose = document.getElementById('chapters-close');
     if (chaptersClose) chaptersClose.addEventListener('click', function () { toggleChapters(false); });
     var markClose = document.getElementById('mark-close');
@@ -8690,6 +8776,59 @@
      探测与保存复用设置页那两个接口，后端不用为这里新增任何东西。 */
   var PICK_KEY = 'xl_picked';
 
+  /* 首次启动扫码登录（v1.9.43）：独立的二维码状态，不走全局登录弹窗 ——
+     那个弹窗在 onboard 全屏层下面，点不到。登录成功后展开关注列表供批量添加。 */
+  var obQrTimer = null;
+  function obLoginStart(openBulk) {
+    var box = document.getElementById('ob-login-box');
+    var qr = document.getElementById('ob-login-qr');
+    var status = document.getElementById('ob-login-status');
+    if (!box || !qr || !status) return;
+    box.hidden = false;
+    qr.innerHTML = '';
+    status.textContent = '正在获取二维码…';
+    fetch('/api/status?refresh=1').then(function (r) { return r.json(); }).then(function (st) {
+      if (st && st.logged) {
+        status.textContent = '已登录：' + (st.uname || ('UID ' + (st.mid || '')));
+        setTimeout(openBulk, 300);
+        return;
+      }
+      fetch('/api/login/qrcode').then(function (r) { return r.json(); }).then(function (d) {
+        if (d.error) { status.textContent = '获取二维码失败：' + d.error; return; }
+        try {
+          new QRCode(qr, {text: d.url, width: 152, height: 152,
+            colorDark: '#000000', colorLight: '#ffffff',
+            correctLevel: QRCode.CorrectLevel.M});
+        } catch (e) { status.textContent = '二维码渲染失败：' + e.message; return; }
+        status.textContent = '用 B 站手机 App 扫码登录';
+        if (obQrTimer) clearInterval(obQrTimer);
+        obQrTimer = setInterval(function () {
+          fetch('/api/login/poll?key=' + encodeURIComponent(d.key))
+            .then(function (r) { return r.json(); })
+            .then(function (s) {
+              if (s.error) { status.textContent = s.error; return; }
+              if (s.code === 0) {
+                clearInterval(obQrTimer); obQrTimer = null;
+                status.textContent = '登录成功，正在读取关注列表…';
+                /* 只刷新「登录态缓存」，不要调 refreshLiveCred —— 那是直播间发弹幕卡片的
+                   UI，首屏根本没渲染（el 里没有这些节点），调了只会在控制台留一串报错。
+                   进主界面时 initMain 会自己再刷一次。 */
+                try { refreshStatus(true); } catch (e) { /* 首屏 el 未就绪，忽略 */ }
+                setTimeout(openBulk, 400);
+              } else if (s.code === 86090) {
+                status.textContent = '已扫码，请在手机上点确认';
+              } else if (s.code === 86038) {
+                status.textContent = '二维码已失效，点按钮重新获取';
+                clearInterval(obQrTimer); obQrTimer = null;
+              } else {
+                status.textContent = '等待扫码…';
+              }
+            }).catch(function () { /* 网络抖动忽略 */ });
+        }, 2000);
+      }).catch(function (e) { status.textContent = '获取二维码出错：' + e.message; });
+    }).catch(function () { status.textContent = '读取登录状态失败'; });
+  }
+
   function showPicker(empty) {
     hideBootVeil();                 // 选择页自己就是首屏，加载动画该收了
     var box = document.getElementById('onboard');
@@ -8983,15 +9122,28 @@
 
     renderCards(STATIONS || []);
     bulkBind();
+    function openBulk() {
+      if (!bulkBox) return;
+      var wasHidden = bulkBox.hidden;
+      form.hidden = false;              // 空态首屏表单还没展开，登录后直接展开
+      bulkBox.hidden = false;
+      form.classList.add('bulk-open');
+      if (bulkTgl) bulkTgl.textContent = '收起关注列表';
+      bulkLoad(wasHidden ? true : false);   // 刚登录 → 强制重读名单
+    }
     if (bulkTgl && bulkBox) {
       bulkTgl.onclick = function () {
-        var open = bulkBox.hidden;
-        bulkBox.hidden = !open;
-        form.classList.toggle('bulk-open', open);
-        bulkTgl.textContent = open ? '收起关注列表' : '从关注列表批量添加 →';
-        if (open) bulkLoad(false);
+        if (!bulkBox.hidden) {
+          bulkBox.hidden = true;
+          form.classList.remove('bulk-open');
+          bulkTgl.textContent = '从关注列表批量添加 →';
+        } else {
+          openBulk();
+        }
       };
     }
+    var obLoginBtn = document.getElementById('ob-login-open');
+    if (obLoginBtn) obLoginBtn.onclick = function () { obLoginStart(openBulk); };
     if (bulkFilter) {
       bulkFilter.oninput = function () {
         bulk.filter = bulkFilter.value || '';
@@ -11520,11 +11672,15 @@
      建格子、单路重连、看门狗重连都会走到 startMultiCell，在那里调一次即可。 */
   function msVolApply(cell) {
     if (!cell) return;
-    var pct = msVolGet(cell.getAttribute('data-id') || '');
+    var id = cell.getAttribute('data-id') || '';
+    var pct = msVolGet(id);
     var s = cell.querySelector('.ms-vol');
     var v = cell.querySelector('video');
     if (s) s.value = String(pct);
-    if (v) { v.volume = pct / 100; v.muted = pct === 0; }
+    /* ⚠️ 隐藏（最小化）的那一路必须**保持静音**：音量档位照旧存着，但声音不能放出来。
+       以前这里只看 pct，于是「刷新开播状态」重建格子后，之前被隐藏的那一路
+       会按存档把声音重新打开 —— 用户听到的就是「隐藏的主播音量被重置/误改」。 */
+    if (v) { v.volume = pct / 100; v.muted = (pct === 0) || !!multiHidden[id]; }
   }
 
   /* 格子底栏（两个来源共用）：名字 + 状态 + 单路画质 + 音量 + 独奏/全屏/聚焦。
@@ -11802,7 +11958,8 @@
       var v = c.querySelector('video');
       var b = c.querySelector('[data-act="solo"]');
       var self = (c === cell);
-      var audible = on && self;
+      // 隐藏（最小化）的那一路即便被「独奏」扫到也不能出声
+      var audible = on && self && !multiHidden[c.getAttribute('data-id')];
       if (v) v.muted = !audible;
       if (b) {
         b.classList.toggle('on', audible);
@@ -11870,6 +12027,7 @@
     applyMultiLayout();
     var cell = document.querySelector('#multi-grid .ms-cell[data-id="' + id + '"]');
     if (cell) {
+      msVolApply(cell);                         // 隐藏期间是强制静音的，回来按存档恢复这一路的音量
       cell.classList.add('just-back');          // 回来的那格闪一下，方便定位
       setTimeout(function () { cell.classList.remove('just-back'); }, 700);
     }
@@ -12134,6 +12292,8 @@
       // 「关注的直播」下只刷名单、**不动画面墙**：走 renderMulti 会先 multiTeardown 把正在播的
       // 几路全部销毁再重连，刷新一下要黑屏好几秒 —— 而用户要的只是「状态新一点」。
       if (multiSrc === 'following') { renderMultiFollowing(true); return; }
+      // 我的板块：只刷状态，别重建（见 refreshMultiStatus 的注释）
+      if (multiSrc === 'stations') { refreshMultiStatus(); return; }
       renderMulti(true);
     });
     var qs = document.getElementById('multi-qn');
@@ -13103,6 +13263,59 @@
     if (item) item.classList.add('on');
     addFollowCell(s);
     mfNote('已加入监控墙：' + (s.uname || s.name || s.mid));
+  }
+
+  /* 「刷新开播状态」（我的板块）：名单没变就**只更新状态文案**，不重建格子。
+
+     为什么不能走 renderMulti(true)：它会 multiTeardown 把每一路都销毁重连
+     （黑屏好几秒），也会把「隐藏 / 独奏」这种只存在于运行时的状态一起抹掉 ——
+     用户 2026-12-02 反馈的「刷新后隐藏的主播又被放出声音」就是这么来的。
+     名单真的变了（新增/删除主播）才回落整墙重建。 */
+  function refreshMultiStatus() {
+    var grid = document.getElementById('multi-grid');
+    if (!grid) return;
+    var cells = [].slice.call(grid.querySelectorAll('.ms-cell'));
+    var haveIds = cells.map(function (c) { return c.getAttribute('data-id'); }).join(',');
+    var note = document.getElementById('multi-note');
+    if (note) note.textContent = '正在刷新开播状态…';
+    fetchStations().then(function (list) {
+      if (state.view !== 'multi') return;
+      var wantIds = (list || []).map(function (s) { return String(s.id); }).join(',');
+      if (wantIds !== haveIds) { renderMulti(true); return; }   // 名单变了：按原逻辑重建
+      return Promise.all(cells.map(function (cell) {
+        var id = cell.getAttribute('data-id') || '';
+        return fetch('/api/live/playinfo?station=' + encodeURIComponent(id))
+          .then(function (r) { return r.json(); })
+          .then(function (d) { return { cell: cell, d: d }; })
+          .catch(function () { return { cell: cell, d: null }; });
+      })).then(function (rows) {
+        if (state.view !== 'multi') return;
+        var offN = 0;
+        rows.forEach(function (x) {
+          var cell = x.cell, d = x.d;
+          if (!cell.isConnected || !d || d.error) return;   // 单路取失败：保持原样，别误报未开播
+          var st = cell.querySelector('[data-role="state"]');
+          var ov = cell.querySelector('.ms-off');
+          var sub = cell.querySelector('.ms-off-sub');
+          if (d.living) {
+            cell._title = d.title || cell._title;
+            if (st) { cell._manual = false; st.textContent = d.title || '直播中'; }
+            if (ov) ov.style.display = 'none';
+            /* 之前「未开播」没建过 player 的，现在开播了要真的连上去；
+               已经在播的一路**什么都不动**，避免刷新打断画面。 */
+            if (!cell._p && cell._s) startMultiCell(cell._s, cell, cell._src);
+          } else {
+            offN++;
+            if (st) st.textContent = '未开播';
+            if (sub) sub.textContent = d.title ? ('未开播 · ' + d.title) : '未开播';
+            if (ov) ov.style.display = '';
+          }
+        });
+        if (note) note.textContent = offN ? (offN + ' 路未开播') : '';
+      });
+    }).catch(function () {
+      if (note) note.textContent = '刷新失败，稍后再试';
+    });
   }
 
   function renderMulti(force) {
@@ -15381,8 +15594,186 @@
     }
   }
 
+  /* ---------------------------------------------------------- 录制回放（v1.9.43）
+     本地 FLV 用 mpegts.js 播，同名 XML 弹幕由 /api/recorder/danmu 解析成 JSON，
+     按 p 字段第一项（相对秒数）对齐。弹幕只在当前时间附近显示，seek 时重置。 */
+  var rp = {player: null, list: [], cursor: 0, active: [], timer: 0, name: '', lane: 0};
+  function rpClose() {
+    if (rp.timer) { clearInterval(rp.timer); rp.timer = 0; }
+    if (rp.player) { try { rp.player.destroy(); } catch (e) {} rp.player = null; }
+    var v = document.getElementById('rp-video');
+    if (v) { try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} }
+    var box = document.getElementById('rp-danmu');
+    if (box) box.innerHTML = '';
+    var m = document.getElementById('rp-mask');
+    if (m) m.hidden = true;
+  }
+  function rpOpen(name) {
+    var m = document.getElementById('rp-mask');
+    var v = document.getElementById('rp-video');
+    var st = document.getElementById('rp-state');
+    var nm = document.getElementById('rp-name');
+    if (!m || !v || !st) return;
+    rpClose();
+    rp.name = name;
+    if (nm) nm.textContent = name;
+    m.hidden = false;
+    st.textContent = '正在读取弹幕…';
+    fetch('/api/recorder/danmu?file=' + encodeURIComponent(name))
+      .then(function (r) { return r.json().then(function (d) { return {ok: r.ok, d: d}; }); })
+      .then(function (x) {
+        if (!x.ok || !x.d || x.d.error) {
+          st.textContent = '弹幕读取失败：' + ((x.d && x.d.error) || '未知错误');
+        } else {
+          rp.list = x.d.danmu || [];
+          rp.cursor = 0;
+          st.textContent = '弹幕 ' + rp.list.length + ' 条；本地录像回放中';
+        }
+        if (typeof mpegts === 'undefined') { st.textContent = '播放库缺失（assets/mpegts.js）'; return; }
+        try {
+          rp.player = mpegts.createPlayer({
+            type: 'flv', isLive: false,
+            url: '/api/recorder/media?file=' + encodeURIComponent(name)
+          }, {enableWorker: false});
+          rp.player.attachMediaElement(v);
+          rp.player.load();
+          rp.player.play().catch(function () {});
+        } catch (e) { st.textContent = '播放失败：' + e.message; return; }
+        if (rp.timer) clearInterval(rp.timer);
+        rp.timer = setInterval(rpTick, 200);
+      }).catch(function (e) { st.textContent = '读取失败：' + e.message; });
+  }
+  function rpTick() {
+    var v = document.getElementById('rp-video');
+    var box = document.getElementById('rp-danmu');
+    if (!v || !box || !rp.list.length) return;
+    var t = v.currentTime || 0;
+    if (t + 0.5 < (rp.lastT || 0)) { rp.cursor = 0; box.innerHTML = ''; rp.active = []; }
+    rp.lastT = t;
+    while (rp.cursor < rp.list.length && rp.list[rp.cursor].t <= t) {
+      var d = rp.list[rp.cursor++];
+      if (d.t < t - 5) continue;           // seek 跳过的旧弹幕不补放
+      var node = document.createElement('span');
+      node.className = 'rp-dm';
+      node.textContent = d.text;
+      node.style.color = '#' + ('000000' + (d.color >>> 0).toString(16)).slice(-6);
+      /* 字号按画面宽度缩放：弹幕文件里的 size 是 1920 宽下的像素值，
+         直接照搬会在一块 700px 的浮层里糊住整张脸。 */
+      var sc = Math.max(0.55, Math.min(1, (box.clientWidth || 960) / 1280));
+      node.style.fontSize = Math.max(11, Math.min(26, Math.round((d.size || 25) * sc))) + 'px';
+      // 分轨道：不分配 top 的话所有弹幕都从左上角同一点飞出来，叠成一坨
+      node.style.top = (4 + (rp.lane++ % 9) * 10) + '%';
+      box.appendChild(node);
+      rp.active.push({node: node, until: Date.now() + 6000});
+      if (box.children.length > 80) box.removeChild(box.firstChild);
+    }
+    var now = Date.now();
+    rp.active = rp.active.filter(function (a) {
+      if (a.until > now) return true;
+      if (a.node.parentNode) a.node.parentNode.removeChild(a.node);
+      return false;
+    });
+  }
+
+  /* ---------------------------------------------------------- 目录选择器（v1.9.45）
+     为什么不用系统原生对话框：SHBrowseForFolder 只能在**进程主线程**弹窗，
+     而所有请求都跑在 ThreadingHTTPServer 的工作线程里 —— 实测工作线程 + OleInitialize
+     也永远弹不出来（还卡住请求），所以「选择」按钮一直是死的。
+     这里改成网页内浏览目录：/api/fs/list 只返回子目录名，点进目录、再点「用这个目录」。 */
+  var fsState = {cb: null, path: '', parent: ''};
+
+  function fsClose() {
+    var m = document.getElementById('fs-mask');
+    if (m) m.hidden = true;
+    fsState.cb = null;
+  }
+
+  function fsRender(d) {
+    var body = document.getElementById('fs-body');
+    var note = document.getElementById('fs-note');
+    var pathEl = document.getElementById('fs-path');
+    var up = document.getElementById('fs-up');
+    if (!body) return;
+    if (d.error) {
+      if (note) note.textContent = d.error;
+      return;
+    }
+    fsState.path = d.path || '';
+    fsState.parent = d.parent || '';
+    if (pathEl) pathEl.textContent = d.path || '我的电脑';
+    if (up) up.disabled = !d.path;
+    if (note) note.textContent = '';
+    var rows = [];
+    (d.drives || []).forEach(function (x) {
+      rows.push('<button class="fs-row" type="button" data-fs-go="' + esc(x.path) + '">💽 '
+        + esc(x.name) + '</button>');
+    });
+    (d.dirs || []).forEach(function (x) {
+      rows.push('<button class="fs-row" type="button" data-fs-go="' + esc(x.path) + '">📁 '
+        + esc(x.name) + '</button>');
+    });
+    body.innerHTML = rows.length ? rows.join('')
+      : '<p class="fs-empty">这个目录下没有子目录，可以直接点「用这个目录」</p>';
+    body.scrollTop = 0;
+  }
+
+  function fsLoad(path) {
+    return fetch('/api/fs/list?path=' + encodeURIComponent(path || ''))
+      .then(function (r) { return r.json(); })
+      .then(fsRender)
+      .catch(function (e) {
+        var note = document.getElementById('fs-note');
+        if (note) note.textContent = '读取目录失败：' + e;
+      });
+  }
+
+  function fsOpen(startPath, cb) {
+    var m = document.getElementById('fs-mask');
+    if (!m) return;
+    fsState.cb = cb;
+    m.hidden = false;
+    fsLoad(startPath || '');
+  }
+
+  function bindFsPicker() {
+    var mask = document.getElementById('fs-mask');
+    if (!mask || mask.getAttribute('data-bound') === '1') return;
+    mask.setAttribute('data-bound', '1');
+    document.getElementById('fs-close').addEventListener('click', fsClose);
+    document.getElementById('fs-cancel').addEventListener('click', fsClose);
+    mask.addEventListener('click', function (e) { if (e.target === mask) fsClose(); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !mask.hidden) fsClose();
+    });
+    document.getElementById('fs-up').addEventListener('click', function () {
+      var up = document.getElementById('fs-up');
+      if (up.disabled) return;
+      fsLoad(fsState.parent || '');
+    });
+    document.getElementById('fs-body').addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-fs-go]') : null;
+      if (b) fsLoad(b.getAttribute('data-fs-go'));
+    });
+    document.getElementById('fs-ok').addEventListener('click', function () {
+      var p = fsState.path;
+      var cb = fsState.cb;
+      fsClose();
+      if (p && cb) cb(p);
+    });
+  }
+
   function bootAux() {
     mountStationPicker();
+    bindFsPicker();
+    /* 录制回放浮层：关闭方式三种（按钮 / 点遮罩 / Esc）。
+       不这么做的话，浮层一旦打开就只能刷新页面 —— 它盖在全部界面之上。 */
+    var rpMask = document.getElementById('rp-mask');
+    var rpCloseBtn = document.getElementById('rp-close');
+    if (rpCloseBtn) rpCloseBtn.addEventListener('click', rpClose);
+    if (rpMask) rpMask.addEventListener('click', function (e) { if (e.target === rpMask) rpClose(); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && rpMask && !rpMask.hidden) rpClose();
+    });
     // 窗口/顶栏折行后标签位置会变，胶囊要跟着重算；拖动时不必实时跟，
     // 停一下再就位（用 instant，免得胶囊在拖动过程中乱滑）。
     window.addEventListener('resize', function () {

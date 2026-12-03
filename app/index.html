@@ -205,10 +205,53 @@ window.__BOOT_T0 = Date.now();
     </div>
   </div>
 
+  <!-- 首次启动扫码登录（v1.9.43）：放在表单外，空态首屏就能看到；
+       登录后自动展开「关注列表批量添加」，不必先随便加一位主播再绕到设置页。 -->
+  <div class="ob-login" id="ob-login">
+    <button class="ob-login-open" id="ob-login-open" type="button">扫码登录，从关注列表添加 →</button>
+    <div class="ob-login-box" id="ob-login-box" hidden>
+      <div id="ob-login-qr" class="ob-login-qr"></div>
+      <p class="ob-login-status" id="ob-login-status">正在获取二维码…</p>
+      <p class="ob-bulk-note">用 B 站手机 App 扫码。登录信息只存在本机，登录后会自动展开关注列表。</p>
+    </div>
+  </div>
+
   <p class="ob-foot">
     <a href="#" id="ob-continue" hidden></a>
     <span id="ob-foot-note">加更多人、改配色或删掉，随时去<b>设置 → 主播管理</b>。</span>
   </p>
+</div>
+
+<!-- 录制回放：本地 FLV + 同名 XML 弹幕（v1.9.43） -->
+<div class="rp-mask" id="rp-mask" hidden>
+  <div class="rp-card" role="dialog" aria-modal="true" aria-label="录制回放">
+    <div class="upd-h">录制回放 <b id="rp-name">—</b>
+      <button class="btn small ghost" id="rp-close" type="button">关闭</button></div>
+    <div class="rp-stage" id="rp-stage">
+      <video id="rp-video" playsinline controls preload="metadata"></video>
+      <div class="rp-danmu" id="rp-danmu"></div>
+    </div>
+    <p class="upd-state" id="rp-state">正在读取弹幕…</p>
+  </div>
+</div>
+
+<!-- 网页内目录选择器（v1.9.45）：替代系统原生对话框。
+     原生 SHBrowseForFolder 只能在进程主线程弹窗，而服务跑在工作线程里 ——
+     按钮点了永远没反应，所以改成自绘。 -->
+<div class="fs-mask" id="fs-mask" hidden>
+  <div class="fs-card" role="dialog" aria-modal="true" aria-label="选择文件夹">
+    <div class="fs-h">
+      <b>选择文件夹</b><span class="fs-path" id="fs-path">—</span>
+      <button class="btn small ghost" id="fs-close" type="button">关闭</button>
+    </div>
+    <div class="fs-body" id="fs-body"></div>
+    <div class="fs-foot">
+      <button class="btn small ghost" id="fs-up" type="button">上一级</button>
+      <span class="fs-note" id="fs-note"></span>
+      <button class="btn small ghost" id="fs-cancel" type="button">取消</button>
+      <button class="btn small primary" id="fs-ok" type="button">用这个目录</button>
+    </div>
+  </div>
 </div>
 
 <div class="glow"></div>
@@ -1639,6 +1682,11 @@ window.__BOOT_T0 = Date.now();
         </div>
       </div>
 
+      <!-- 分P 面板：挂在 player-box 上而不是 .pv-ctrl 里 —— 播放页的音乐模式会把
+           .pv-ctrl 整条隐藏，放里面就点不到了。 -->
+      <div class="pv-pop parts-panel" id="parts-panel" role="menu" aria-label="分P" hidden>
+        <ul class="qn-list" id="parts-list"></ul>
+      </div>
       <div class="pv-ctrl" id="pv-ctrl">
         <div class="pv-progress" id="ctrl-progress" title="点击或拖动跳转">
           <div class="pv-buffer" id="ctrl-buffer"></div>
@@ -1682,6 +1730,11 @@ window.__BOOT_T0 = Date.now();
                     title="清晰度"><span id="qn-label">清晰度…</span></button>
             <div class="pv-pop pv-qnpop" id="quality-panel" role="menu"
                  aria-label="清晰度" hidden><ul class="qn-list" id="qn-list"></ul></div>
+          </span>
+          <!-- 分P：只在「回放 / 歌单」且有多个分P 时出现（直播流没有分P，按视图隐藏） -->
+          <span class="pv-popwrap" id="parts-wrap" hidden>
+            <button class="pv-ic pv-txt pv-qnbtn" id="btn-parts" type="button"
+                    aria-haspopup="menu" aria-expanded="false" title="选择分P">分P</button>
           </span>
           <!-- 倍速：与 B 站点播页一样放在清晰度右侧；直播流没有倍速，按视图隐藏 -->
           <span class="pv-ratewrap" id="rate-wrap">
@@ -1796,6 +1849,7 @@ window.__BOOT_T0 = Date.now();
               <button class="mv-btn" id="pp-prev" type="button" title="上一首">⏮</button>
               <button class="mv-btn mv-play" id="pp-toggle" type="button" title="播放 / 暂停">▶</button>
               <button class="mv-btn" id="pp-next" type="button" title="下一首">⏭</button>
+              <button class="mv-btn mv-parts" id="mv-parts" type="button" title="选择分P" hidden>分P</button>
               <button class="mv-btn" id="mv-queue-btn" type="button" title="播放列表">☰</button>
             </div>
             <div class="mv-right">

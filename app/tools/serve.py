@@ -1120,10 +1120,11 @@ STATIONLESS_OK = (
     "/api/playlist/create", "/api/playlist/move",
     "/api/playlist/like", "/api/lyrics", "/api/stations/weibo", "/api/dd/actions", "/api/dd/wordcloud", "/api/dd/lives", "/api/dd/fans", "/api/dd/profile",
     # 录播姬：录的是任意直播间，与「有没有注册主播」无关
-    "/api/recorder/state", "/api/recorder/files", "/api/recorder/add",
+    "/api/recorder/state", "/api/recorder/files", "/api/recorder/danmu",
+    "/api/recorder/media", "/api/recorder/add",
     "/api/recorder/remove", "/api/recorder/start", "/api/recorder/stop",
     "/api/recorder/settings", "/api/recorder/pick", "/api/recorder/open",
-    "/api/recorder/name_test", "/api/recorder/reveal",
+    "/api/recorder/name_test", "/api/recorder/reveal", "/api/fs/list",
 )
 
 
@@ -1223,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.42"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.46"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2669,54 +2670,120 @@ def api_clip_cover_choose(obj):
                  "landscape": r["landscape"], "portrait": r["portrait"]}
 
 
-def _pick_dir_win32(initial=""):
-    """Windows 原生「选择文件夹」对话框（ctypes，不依赖 tk/Add-Type）。"""
+def _pick_dir_win32(initial="", title="选择文件夹"):
+    """Windows 原生「选择文件夹」对话框；返回选中路径、"" = 用户取消、None = 不支持。
+
+    ⚠️ 这里修过两个致命错（v1.9.45），它们让「选择」按钮**永远**打不开：
+       ① `BROWSEINFOW.pszDisplayName` 声明成 LPWSTR 却传 `create_unicode_buffer` →
+          `TypeError: incompatible types, c_wchar_Array_1024 ... instead of c_wchar_p`，
+          异常被外层 `except Exception: return None` 吞掉 → 接口恒回 501，
+          而前端只在有 dir 时才给提示 → 按钮点了完全没反应。
+          改成 `POINTER(c_wchar)` 才接受缓冲区。
+       ② `shell32.SHBrowseForFolderW` 没声明 restype，默认 `c_int` —— 64 位下 PIDL 指针
+          被截断，即便弹窗出来了取路径也必然失败。显式 `c_void_p` + argtypes。
+    另外：对话框必须在 **STA 线程**里有自己的消息循环；原来在 HTTP 线程里
+    `CoInitialize(None)`（MTA）弹窗，行为不确定。
+    """
     if os.name != "nt":
         return None
     try:
         import ctypes
         from ctypes import wintypes
-        ole32 = ctypes.windll.ole32
-        shell32 = ctypes.windll.shell32
-        ole32.CoInitialize(None)
-
-        class BROWSEINFOW(ctypes.Structure):
-            _fields_ = [("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p),
-                        ("pszDisplayName", wintypes.LPWSTR), ("lpszTitle", wintypes.LPCWSTR),
-                        ("ulFlags", wintypes.UINT), ("lpfn", ctypes.c_void_p),
-                        ("lParam", wintypes.LPARAM), ("iImage", ctypes.c_int)]
-
-        BFFM_INITIALIZED = 1
-        BFFM_SETSELECTIONW = 0x400 + 102
-        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_int, wintypes.HWND, ctypes.c_uint,
-                                     wintypes.WPARAM, wintypes.LPARAM)
-        init = os.path.abspath(initial) if initial else ""
-
-        def _cb(hwnd, msg, wp, lp):
-            if msg == BFFM_INITIALIZED and init:
-                shell32.SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, init)
-            return 0
-
-        fn = WNDPROC(_cb)
-        buf = ctypes.create_unicode_buffer(1024)
-        bi = BROWSEINFOW(None, None, buf, "选择保存片段的位置", 0, fn, 0, 0)
-        pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
-        if not pidl:
-            return ""
-        try:
-            out = ctypes.create_unicode_buffer(2048)
-            if not shell32.SHGetPathFromIDListW(pidl, out):
-                return ""
-            return out.value
-        finally:
-            ole32.CoTaskMemFree(pidl)
     except Exception:
         return None
+
+    box = {}
+
+    def run():
+        try:
+            ole32 = ctypes.windll.ole32
+            shell32 = ctypes.windll.shell32
+            user32 = ctypes.windll.user32
+        except Exception as e:
+            box["err"] = str(e)
+            return
+        try:
+            # ⚠️ 必须用 OleInitialize（= STA + OLE）。实测只 CoInitializeEx(STA) 时
+            #    SHBrowseForFolderW 立刻返回 NULL，连窗口都不建 —— 看起来就是「点了没反应」。
+            hr = ole32.OleInitialize(None)
+            if hr not in (0, 1):                     # S_OK / S_FALSE（已初始化）
+                ole32.CoInitializeEx(None, 0x2)
+        except Exception:
+            pass
+        try:
+            class BROWSEINFOW(ctypes.Structure):
+                _fields_ = [("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p),
+                            ("pszDisplayName", ctypes.POINTER(ctypes.c_wchar)),
+                            ("lpszTitle", wintypes.LPCWSTR), ("ulFlags", wintypes.UINT),
+                            ("lpfn", ctypes.c_void_p), ("lParam", wintypes.LPARAM),
+                            ("iImage", ctypes.c_int)]
+
+            BFFM_INITIALIZED = 1
+            BFFM_SETSELECTIONW = 0x400 + 102
+            BIF_RETURNONLYFSDIRS = 0x1
+            BIF_EDITBOX = 0x10
+            BIF_NEWDIALOGSTYLE = 0x40
+            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_int, wintypes.HWND, ctypes.c_uint,
+                                         wintypes.WPARAM, wintypes.LPARAM)
+            init = os.path.abspath(initial) if initial else ""
+
+            # ⚠️ SendMessageW 在 user32 里，不在 shell32 —— 写成 shell32.SendMessageW
+            #    会在初始化回调里抛 `function 'SendMessageW' not found`，
+            #    对话框直接建不起来，表现为「点了没反应」。
+            user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                            wintypes.WPARAM, wintypes.LPWSTR]
+
+            def _cb(hwnd, msg, wp, lp):
+                if msg == BFFM_INITIALIZED and init:
+                    try:
+                        user32.SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, init)
+                    except Exception:
+                        pass
+                return 0
+
+            fn = WNDPROC(_cb)
+            buf = ctypes.create_unicode_buffer(1024)
+            bi = BROWSEINFOW(user32.GetForegroundWindow(), None, buf, title,
+                             BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE,
+                             ctypes.cast(fn, ctypes.c_void_p), 0, 0)
+            shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BROWSEINFOW)]
+            shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+            pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
+            if not pidl:
+                box["path"] = ""                     # 取消
+                return
+            try:
+                out = ctypes.create_unicode_buffer(2048)
+                shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+                shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+                box["path"] = out.value if shell32.SHGetPathFromIDListW(pidl, out) else ""
+            finally:
+                try:
+                    ole32.CoTaskMemFree(ctypes.c_void_p(pidl))
+                except Exception:
+                    pass
+        except Exception as e:
+            box["err"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+        finally:
+            try:
+                ole32.OleUninitialize()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=run, name="pick-dir", daemon=True)
+    t.start()
+    t.join(300)                                       # 弹窗挂住也不能把请求永久挂死
+    if t.is_alive():
+        return ""
+    if "err" in box:
+        print("[pick] 原生选择器失败：%s" % box["err"])
+        return None
+    return box.get("path", "")
 
 
 def api_clip_pick(obj):
     cur = _clip_check_dir(obj.get("initial") or _clip_default_dir()) or _clip_default_dir()
-    p = _pick_dir_win32(cur)
+    p = _pick_dir_win32(cur, "选择片段保存目录")
     if p is None:
         return 501, {"error": "这个系统不支持原生文件夹选择，请直接输入路径", "dir": ""}
     if p == "":
@@ -3675,19 +3742,38 @@ def _rc_dm_write(entry, line):
         pass
 
 
+def _rc_int(v, default):
+    """宽松取整数：B 站字段偶尔是 "" / null / "12.0"，直接 int() 会整条丢。"""
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return default
+
+
 def _rc_dm_line(info, start_ts):
-    """DANMU_MSG → 一行 <d p="...">。解析不出来返回空串。"""
+    """DANMU_MSG → 一行 <d p="...">。解析不出来返回空串。
+
+    ⚠️ 字段位置踩过坑（v1.9.44 修的「弹幕文件完全没内容」）：
+       B 站现在把 模式 / 字号 / 颜色 放在 **info[0]**（例：[0,1,25,16777215,<ms>,…]），
+       而 info[2] 是用户（[uid, 昵称, …]）、info[3] 是**粉丝牌**（[等级, 牌子, 主播名, …]）。
+       老代码从 info[3] 取 size/color —— 拿到的是牌子等级和牌子名字，
+       `int("酷萨")` 抛 ValueError → 整条被 except 吞掉、写不出任何一行，
+       表现就是 XML 只有表头。字号/颜色改从 info[0] 取，并且全部走宽松转换。
+    """
     try:
         meta = info[0] or []
         text = str(info[1] or "")
-        who = info[2] or []
-        style = info[3] or []
-        ts = float(meta[4] or 0) / 1000.0
+        who = info[2] if isinstance(info[2], list) else []
+        ts = float(meta[4] or 0) / 1000.0 if len(meta) > 4 else 0.0
         rel = max(0.0, ts - start_ts) if ts else 0.0
-        mode = int(meta[1] if len(meta) > 1 else 1) or 1
-        size = int(style[0] if style else 25) or 25
-        color = int(style[1] if len(style) > 1 else 16777215) or 16777215
-        uid = int(who[0] or 0) if who else 0
+        mode = _rc_int(meta[1] if len(meta) > 1 else 1, 1) or 1
+        size = _rc_int(meta[2] if len(meta) > 2 else 25, 25) or 25
+        color = _rc_int(meta[3] if len(meta) > 3 else 16777215, 16777215) or 16777215
+        uid = _rc_int(who[0] if who else 0, 0)
+        # 控制字符会让整份 XML 解析失败（ET.parse 报 invalid token），先剔掉
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+        if not text:
+            return ""
         p = "%.2f,%d,%d,%d,%d,0,%d,0" % (rel, mode, size, color,
                                          int(ts * 1000) if ts else 0, uid)
         return '<d p="%s">%s</d>\n' % (p, html.escape(text, quote=False))
@@ -3728,12 +3814,13 @@ def _rc_dm_parse(data, entry, start_ts):
 
 
 def _rc_dm_worker(room, path, start_ts, stop, entry):
+    # 公开直播的弹幕网关用 buvid3 访客身份就能连，登录不是必需的。
+    # 原来这里直接 return，未登录时只剩一个空 XML（甚至没有文件），是「弹幕文件不可用」的主因。
+    uid = 0
     try:
-        if self_uid() <= 0:
-            _rc_log("未登录 B 站，跳过弹幕保存", room, entry.get("name"), "warn")
-            return
+        uid = int(self_uid() or 0)
     except Exception:
-        return
+        pass
     try:
         fh = open(path, "w", encoding="utf-8", newline="\n")
     except OSError as e:
@@ -3762,7 +3849,7 @@ def _rc_dm_worker(room, path, start_ts, stop, entry):
                 sock = _ws_handshake(host, port, "/sub", {
                     "Origin": "https://live.bilibili.com", "User-Agent": UA, "Cookie": ck})
                 _ws_send(sock, _bili_pack(json.dumps({
-                    "uid": self_uid(), "roomid": int(room), "proto_ver": 2,
+                    "uid": uid, "roomid": int(room), "proto_ver": 2,
                     "buvid": bili_buvid3(), "platform": "web", "clientver": "1.14.3",
                     "type": 2, "key": info["token"]}).encode(), 7))
                 entry["err"] = ""
@@ -4239,7 +4326,60 @@ def api_rc_state(query):
                  "rooms": [_rc_room_payload(doc, r) for r in doc["rooms"]]}
 
 
+def _rc_flv_paths(d):
+    """列出一个输出目录里的 .flv —— 含**一层子目录**。
+
+    ⚠️ 默认文件名模板按主播名分子目录（`<目录>/<主播名>/录制-….flv`），而文件列表
+       原来只 `os.listdir(目录)`：于是面板永远显示「还没有录制文件」，
+       连带「回放」按钮和弹幕侧车都找不到文件。这里把一层子目录一并扫掉。
+    """
+    d2 = _clip_check_dir(d)
+    if not d2 or not os.path.isdir(d2):
+        return []
+    roots = [d2]
+    try:
+        roots += [os.path.join(d2, x) for x in os.listdir(d2)
+                  if os.path.isdir(os.path.join(d2, x))]
+    except OSError:
+        pass
+    out = []
+    for root in roots:
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for f in names:
+            if f.lower().endswith(".flv"):
+                fp = os.path.join(root, f)
+                if os.path.isfile(fp):
+                    out.append(fp)
+    return out
+
+
+def _rc_dirs(doc):
+    """所有可能放录像的目录：各房间自己的 + 全局输出目录。"""
+    ds = set()
+    for r in doc["rooms"]:
+        d = _clip_check_dir(r.get("dir") or doc["settings"]["dir"])
+        if d:
+            ds.add(os.path.abspath(d))
+    d0 = _clip_check_dir(doc["settings"]["dir"])
+    if d0:
+        ds.add(os.path.abspath(d0))
+    return ds
+
+
+def _rc_find_flv(dirs, name):
+    """按文件名找录像（允许一层子目录，见 _rc_flv_paths）。"""
+    for d in dirs:
+        for fp in _rc_flv_paths(d):
+            if os.path.basename(fp) == name:
+                return fp
+    return None
+
+
 def api_rc_files(query):
+
     """GET /api/recorder/files?room= —— 已录文件（按修改时间倒序）。"""
     room = (query.get("room", [""])[0] or "").strip()
     doc = _rc_doc()
@@ -4255,17 +4395,7 @@ def api_rc_files(query):
     out = []
     seen = set()
     for rm, nm, d in targets:
-        d2 = _clip_check_dir(d)
-        if not d2 or not os.path.isdir(d2):
-            continue
-        try:
-            names = os.listdir(d2)
-        except OSError:
-            continue
-        for f in names:
-            if not f.lower().endswith(".flv"):
-                continue
-            fp = os.path.join(d2, f)
+        for fp in _rc_flv_paths(d):
             # 多个房间用同一个输出目录时（默认就是），同一文件只会被扫一次
             if fp in seen:
                 continue
@@ -4274,15 +4404,130 @@ def api_rc_files(query):
             except OSError:
                 continue
             seen.add(fp)
-            out.append({"room": rm, "name": nm, "file": f, "size": stt.st_size,
-                        "mtime": int(stt.st_mtime), "dir": d2,
-                        "path": fp})
+            out.append({"room": rm, "name": nm, "file": os.path.basename(fp),
+                        "size": stt.st_size, "mtime": int(stt.st_mtime),
+                        "dir": os.path.dirname(fp), "path": fp})
     out.sort(key=lambda x: -x["mtime"])
     return 200, {"files": out[:300], "total": len(out),
                  "dir": doc["settings"]["dir"]}
 
 
+def _rc_danmu_read(path):
+    """解析录制侧车 XML → [{t, text, mode, size, color}]，按 t 升序。
+
+    p 字段是 B 站播放器格式：时间,模式,字号,颜色,时间戳,池,uid,数据id。
+    第一项就是相对视频开头的秒数，正好用来对齐本地 FLV 回放。
+
+    ⚠️ 录制被强杀（关软件、断电、结束进程）时 XML 只写了开头、没有 `</i>` 收尾，
+       直接 ET.parse 会整份失败 —— 用户看到的就是「弹幕文件不可用」。
+       这里先补收尾、切掉最后半条记录再解析，已经写进文件的那部分照样能读。
+    """
+    try:
+        import xml.etree.ElementTree as ET
+        with open(path, encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+        if "</i>" not in raw:
+            cut = raw.rfind("</d>")
+            if cut > 0:
+                raw = raw[:cut + 4]
+            raw += "\n</i>\n"
+        root = ET.fromstring(raw)
+    except Exception as e:
+        return None, "弹幕文件读取失败：%s" % e
+    out = []
+    for d in root.iter("d"):
+        p = (d.get("p") or "").split(",")
+        if not p:
+            continue
+        try:
+            t = max(0.0, float(p[0]))
+        except (ValueError, IndexError):
+            t = 0.0
+
+        def f(i, default):
+            try:
+                return int(float(p[i]))
+            except (ValueError, IndexError):
+                return default
+
+        text = d.text or ""
+        if text:
+            out.append({"t": round(t, 2), "text": text, "mode": f(1, 1),
+                        "size": f(2, 25), "color": f(3, 16777215)})
+    out.sort(key=lambda x: x["t"])
+    return out, ""
+
+
+def api_rc_danmu(query):
+    """GET /api/recorder/danmu?file=<录制文件名> —— 读取同名 XML 侧车。"""
+    name = (query.get("file", [""])[0] or "").strip()
+    if not name.lower().endswith(".flv"):
+        return 400, {"error": "只接受录制生成的 .flv 文件"}
+    hit = _rc_find_flv(_rc_dirs(_rc_doc()), name)
+    if not hit:
+        return 404, {"error": "录制文件不存在"}
+    xml = os.path.splitext(hit)[0] + ".xml"
+    if not os.path.isfile(xml):
+        return 404, {"error": "这份录制没有弹幕文件（可能录制时未开启弹幕保存）"}
+    danmu, err = _rc_danmu_read(xml)
+    if err:
+        return 500, {"error": err}
+    return 200, {"file": name, "count": len(danmu), "danmu": danmu}
+
+
+def _rc_media_path(name):
+    """校验录制文件名 → 绝对路径；只允许输出目录内的 .flv，防目录穿越。"""
+    if not name or not name.lower().endswith(".flv") or "/" in name or "\\" in name:
+        return None
+    return _rc_find_flv(_rc_dirs(_rc_doc()), name)
+
+
+def api_rc_media(handler, query):
+    """GET /api/recorder/media?file=<录制文件名> —— 本地 FLV 回放（支持 Range）。"""
+    name = (query.get("file", [""])[0] or "").strip()
+    path = _rc_media_path(name)
+    if not path:
+        return 404, {"error": "录制文件不存在"}
+    size = os.path.getsize(path)
+    rng = handler.headers.get("Range") or ""
+    start, end = 0, size - 1
+    status = 200
+    if rng.startswith("bytes="):
+        m = re.match(r"bytes=(\d+)-(\d*)", rng)
+        if m:
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else size - 1
+            if start >= size:
+                handler.send_response(416)
+                handler.send_header("Content-Range", "bytes */%d" % size)
+                handler.end_headers()
+                return None
+            end = min(end, size - 1)
+            status = 206
+    handler.send_response(status)
+    handler.send_header("Content-Type", "video/x-flv")
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Content-Length", str(end - start + 1))
+    if status == 206:
+        handler.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+    handler.end_headers()
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(1 << 18, left))
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                left -= len(chunk)
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    return None
+
+
 def api_rc_add(obj):
+
     """POST /api/recorder/add {input} —— 房间号 / 直播间链接 / 主播 UID。"""
     _rc_ensure_loop()
     doc = _rc_doc()
@@ -4451,10 +4696,49 @@ def api_rc_name_test(obj):
         _clip_check_dir(doc["settings"]["dir"]) or doc["settings"]["dir"], rel) + ".flv"}
 
 
+def api_fs_list(query):
+    """GET /api/fs/list?path= —— 列出某个目录下的**子目录**（给网页里的目录选择器用）。
+
+    为什么不用系统原生对话框：`SHBrowseForFolder` 必须在**进程主线程**上调用，
+    而这里所有请求都跑在 ThreadingHTTPServer 的工作线程里（实测工作线程 + OleInitialize
+    也永远不弹窗、直接卡住），所以「选择」按钮一直是死的。网页内自绘选择器不依赖
+    窗口线程、也不会被浏览器挡在后面，行为可预期。
+    只列目录名，不读文件内容；不传 path 时给驱动器列表。
+    """
+    raw = (query.get("path", [""])[0] or "").strip()
+    if not raw:
+        drives = []
+        for c in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            root = c + ":\\"
+            if os.path.isdir(root):
+                drives.append({"name": c + ":", "path": root})
+        return 200, {"path": "", "parent": "", "drives": drives, "dirs": []}
+    p = os.path.abspath(os.path.expanduser(raw))
+    if not os.path.isdir(p):
+        return 400, {"error": "目录不存在：%s" % p}
+    dirs = []
+    try:
+        with os.scandir(p) as it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        dirs.append({"name": e.name, "path": e.path})
+                except OSError:
+                    continue
+    except OSError as e:
+        return 400, {"error": "读取目录失败：%s" % str(e)[:80]}
+    dirs.sort(key=lambda d: d["name"].lower())
+    trimmed = p.rstrip("\\/")
+    parent = os.path.dirname(trimmed)
+    if parent and parent == trimmed:
+        parent = ""                     # 盘符根目录：上一级就是驱动器列表
+    return 200, {"path": p, "parent": parent or "", "dirs": dirs[:800]}
+
+
 def api_rc_pick(obj):
     doc = _rc_doc()
     cur = _clip_check_dir(doc["settings"]["dir"]) or _rc_default_dir()
-    p = _pick_dir_win32(cur)
+    p = _pick_dir_win32(cur, "选择录制输出目录")
     if p is None:
         return 501, {"error": "这个系统不支持原生文件夹选择，请直接输入路径"}
     if p == "":
@@ -9497,6 +9781,9 @@ def api_login_poll(key):
             save_credential("SESSDATA", sess)
         if jct:
             save_credential("bili_jct", jct)
+        # ⚠️ 必须清掉 uid 缓存：未登录启动时 self_uid() 会把 0 缓存下来，
+        #    不清的话「首屏扫码登录 → 立刻读关注列表」会一直 401，得重启软件才有用。
+        _UID[0] = None
         out["logged"] = bool(sess)
         out["jct"] = bool(jct)
         if not sess:
@@ -9508,6 +9795,7 @@ def api_login_poll(key):
 
 def api_logout():
     status_cache_clear()
+    _UID[0] = None                 # 退出后再扫码登录要重新取 uid，别沿用上一个人的
     if os.path.exists(SESS_FILE):
         try:
             os.remove(SESS_FILE)
@@ -11174,6 +11462,15 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_rc_state(q))
         if parsed.path == "/api/recorder/files":
             return self._json(*api_rc_files(q))
+        if parsed.path == "/api/fs/list":
+            return self._json(*api_fs_list(q))
+        if parsed.path == "/api/recorder/danmu":
+            return self._json(*api_rc_danmu(q))
+        if parsed.path == "/api/recorder/media":
+            r = api_rc_media(self, q)
+            if r is not None:
+                return self._json(*r)
+            return None
         if parsed.path == "/api/dd/actions":
             return self._json(*api_dd_actions(q))
         if parsed.path == "/api/dd/profile":
