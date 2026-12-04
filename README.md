@@ -1,6 +1,6 @@
 # ReplayRadio Client
 
-**[官网](https://ooohhhxxx.github.io/replayradio-client/)** · **[⬇ 下载 v0.1.2](https://github.com/ooohhhxxx/replayradio-client/releases/tag/v0.1.2)** — 解压后双击 `ReplayRadio.exe`
+**[官网](https://ooohhhxxx.github.io/replayradio-client/)** · **[⬇ 下载 v0.1.3](https://github.com/ooohhhxxx/replayradio-client/releases/tag/v0.1.3)** — 解压后双击 `ReplayRadio.exe`
 
 把 [DcC176/replay-radio](https://github.com/DcC176/replay-radio)（噼里啪啦）包成一个**真正的桌面客户端**：双击就出窗口，不起浏览器、不弹地址栏、不手动开端口。
 
