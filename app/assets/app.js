@@ -664,6 +664,40 @@
     }).catch(function () { /* 过渡被打断就保持已切换的状态，不影响结果 */ });
   }
 
+  /* ---------------------------------------------------------- 线路修复（CDN 兜底）
+     补丁本体 = `assets/cdnfix.js`（用户给的修复包原样收进来，一行未改）。它解决两件事：
+       · 录播：B 站下发的地址落在 cn-jsnj-fx-*.bilivideo.com —— 该组节点 TLS 握手不响应，
+         播放器一直「缓冲中」。补丁把 MPD 里的上游地址换成 upos-sz-mirror*。
+       · 直播：服务端只会用 B 站给的第一路（正好是坏节点），补丁在页面侧自己要素材地址、
+         挑一条可用的，走 /api/stream?u= 转发。
+     ⚠️ 它是**页面级猴子补丁**（改写 fetch/XHR 与 mpegts.createPlayer），挂上就卸不掉，
+        所以开关只能"下次加载页面时生效"；关掉即完全不加载，不影响任何其它功能。
+     默认**开**：用户反馈的就是「不加这个补丁就一直缓冲中」。 */
+  function cdnFixOn() {
+    return store.get('xl_cdnfix', true) !== false;
+  }
+
+  function applyCdnFix() {
+    if (!cdnFixOn() || document.getElementById('cdnfix-js')) return;
+    var sc = document.createElement('script');
+    sc.id = 'cdnfix-js';
+    sc.src = 'assets/cdnfix.js';
+    document.head.appendChild(sc);
+  }
+
+  function bindCdnFix() {
+    var cb = document.getElementById('set-cdnfix');
+    if (!cb || cb.getAttribute('data-bound') === '1') return;
+    cb.setAttribute('data-bound', '1');
+    cb.checked = cdnFixOn();
+    cb.addEventListener('change', function () {
+      store.set('xl_cdnfix', !!cb.checked);
+      if (typeof pvToast === 'function') {
+        pvToast(cb.checked ? '已开启线路修复 · 刷新页面后生效' : '已关闭线路修复 · 刷新页面后生效');
+      }
+    });
+  }
+
   function syncThemeUI() {
     var box = document.getElementById('theme-light');
     if (box) box.checked = isLightTheme();
@@ -1760,6 +1794,10 @@
       try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 隐私模式等，忽略 */ }
     }
   };
+
+  /* 线路修复补丁在这里就挂上：首屏选主播页/登录页也可能要播放，等 bind() 太晚。
+     脚本是 async=false 的本地资源，加载顺序仍在 app.js 之后、用户点播之前。 */
+  applyCdnFix();
 
   /* 音量存档：键随板块走（与播放进度同一口径，`progressSid` 优先于 ST）。 */
   function volKeyNow() {
@@ -3146,6 +3184,21 @@
   var QUICK_DEFAULT = ['丨吧宝宝'];        // 首次进入时给一条示例
   var quickEdit = false;                  // 编辑模式：点标签即删除
 
+  /* 带超时的 GET：扫码二维码这类「等服务端现取」的接口，卡住时 UI 会永远停在
+     「正在获取二维码…」—— 用户看到的就是「二维码加载不出来」。超时必须给出去。 */
+  function getJSONTimeout(url, ms) {
+    var ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctl) ctl.abort(); }, ms || 12000);
+    return fetch(url, ctl ? { signal: ctl.signal } : undefined)
+      .then(function (r) { return r.json(); })
+      .then(function (d) { clearTimeout(timer); return d; })
+      .catch(function (e) {
+        clearTimeout(timer);
+        if (e && e.name === 'AbortError') throw new Error('请求超时（本机服务无响应）');
+        throw e;
+      });
+  }
+
   function postJSON(url, obj) {
     return fetch(url, {
       method: 'POST',
@@ -3268,6 +3321,19 @@
       // 直播间不再另放一个「清晰度」—— 同一个功能摆两处只会互相打架。
       if (qnList.length) setQualityList(qnList, d.current_qn);
       if (!d.living) {
+        /* 查不到状态（412 限流 / 接口抖动）**不等于**没开播：这时保留当前画面与弹幕，
+           只在信息条上说明。以前一律按「未开播」走 liveOffline()，会把正在播的流
+           销毁掉 —— 用户看到的就是「画面突然没了、只剩一句未开播」。 */
+        if (d.unknown) {
+          el.liveInfo.innerHTML = '<b>开播状态暂时不可用</b>'
+            + (d.error ? ' · ' + esc(d.error) : '');
+          if (livePlayer) return;          // 还在播：一个字都不动
+          el.banner.hidden = false;
+          el.banner.innerHTML = '<div>' + esc('开播状态暂时拿不到（B 站限流），'
+            + '稍后会自动恢复。') + '</div>';
+          chatStart();
+          return;
+        }
         el.liveInfo.innerHTML = '<b>未开播</b>';
         el.quality.innerHTML = '<option value="">未开播</option>';
         el.quality.disabled = true;
@@ -3290,8 +3356,11 @@
       el.banner.hidden = true;
       startLive(d.current_qn);
       chatStart();
-    }).catch(function () {
-      el.liveInfo.textContent = '直播状态获取失败（本机服务没起？）';
+    }).catch(function (e) {
+      /* 以前这里只有一句「本机服务没起？」—— 而真正的失败可能是渲染阶段抛错、
+         也可能是服务端回了非 JSON，用户与日志都看不出是哪一种。带上原因。 */
+      el.liveInfo.textContent = '直播状态获取失败：'
+        + ((e && e.message) || '本机服务没起？');
     });
   }
 
@@ -4244,10 +4313,15 @@
       var meta = [];
       if (s.mid) meta.push('UID ' + s.mid);
       if (s.room) meta.push('房间 ' + s.room);
-      // 来源 ID 藏在嵌套的 series 里（/api/stations 给的是 station_head 的结构），
-      // 顶层那个 series_id 是另一条负载的形状 —— 两处都认，免得永远显示「自动发现」
-      var srcId = s.series_id || (s.series && s.series.id) || '';
-      meta.push(srcId ? ('来源 ' + srcId + '（已指定）') : '来源自动发现');
+      // /api/stations 给的是 station_head 结构：来源 ID 在 series.id 里，
+      // 是否「手填」要看 series.source（config / auto / pending）——
+      // 只看「有没有 id」会把自动发现到的也标成「已指定」（issue #2）。
+      var srcId = (s.series && s.series.id) || s.series_id || '';
+      var srcManual = ((s.series && s.series.source) || '') === 'config'
+        || (!s.series && !!s.series_id);
+      meta.push(srcId
+        ? ('来源 ' + srcId + (srcManual ? '（已指定）' : '（自动发现）'))
+        : '来源自动发现');
       /* 名与元信息分两行 —— 原来挤在一行时，UID/房间号那串没有宽度约束，
          会把主播名压到几乎看不见（自定义 UID 变长后更明显）。
          行首那个圆点本身就是 <input type="color">，点一下就能改这位的板块色；
@@ -4532,7 +4606,10 @@
     var nm = nmEl ? (nmEl.value || '').trim() : '';
     if (nm) { body.name = nm; body.short = nm; }
     var sid = (sel.value || '').trim();
-    if (sid) body.series_id = sid;      // 留空 = 自动发现（v2 语义）
+    /* ⚠️ 必须**无条件**带上 series_id：以前只在非空时才发，于是「选自动 + 保存」
+       的请求里根本没有这个键，服务端按「没传就不动」处理 —— 旧的 series_id 永远
+       留在文件里，页面还提示「已保存」。空串是合法的「回到自动发现」（见 _station_field）。 */
+    body.series_id = sid;
     var acc = document.getElementById('st-accent');
     if (acc && acc.value) body.accent = acc.value;   // 检测时自动取的，用户改过就用改过的
     stTip('正在保存…');
@@ -4594,6 +4671,7 @@
 
   function renderSettings() {
     bindSettings();
+    bindCdnFix();               // 线路修复开关（幂等）
     syncDefaultViewUI();        // 幂等：已经填过就直接返回（见 syncDefaultViewUI 里的守卫）
     syncLampModeUI();
     syncFeedbackUI();
@@ -4875,6 +4953,11 @@
   function pageSetup() {
     pageAlive();
     setInterval(pageAlive, 20000);
+    /* 后台标签页被浏览器冻结时，上面的 20 秒定时器会**整个停掉** —— 服务端等不到心跳
+       就会按「页面已关」退出，回来一刷新就是「端口不可达」。所以回到前台先立刻报到一次。 */
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) pageAlive();
+    });
     window.addEventListener('pagehide', function (ev) {
       if (ev.persisted) return;                 // 进 bfcache：不是关闭，回来还要用
       try {
@@ -5942,13 +6025,21 @@
       })
       .catch(function () {
         state.offline = true;
-        el.banner.innerHTML = '<div>'
-          + '<b>本机服务没有连上，所以无法播放。</b><br><br>'
-          + '请不要直接双击 <code>index.html</code>，也不要在静态预览里看。<br>'
-          + '正确做法：双击项目里的 <code>启动.bat</code>，<br>'
-          + '然后访问 <code>http://127.0.0.1:8765/</code>。<br><br>'
-          + '（播放需要本机服务代取 B 站的流：浏览器无法直接播放它。）'
-          + '</div>';
+        var servedByApp = /^https?:$/.test(location.protocol);
+        el.banner.innerHTML = servedByApp
+          ? '<div>'
+            + '<b>本机服务已经停止，所以无法播放。</b><br><br>'
+            + '软件在「网页长时间没有心跳」时会自动退出（后台标签页被系统冻结时也会）。<br>'
+            + '重新打开 <code>噼里啪啦</code>（或右键托盘图标 → 打开控制台）即可恢复，<br>'
+            + '然后再刷新本页 —— 直接刷新是连不上已经退出的服务的。'
+            + '</div>'
+          : '<div>'
+            + '<b>本机服务没有连上，所以无法播放。</b><br><br>'
+            + '请不要直接双击 <code>index.html</code>，也不要在静态预览里看。<br>'
+            + '正确做法：双击项目里的 <code>启动.bat</code>，<br>'
+            + '然后访问 <code>http://127.0.0.1:8765/</code>。<br><br>'
+            + '（播放需要本机服务代取 B 站的流：浏览器无法直接播放它。）'
+            + '</div>';
         el.banner.hidden = false;
         el.npTitle.textContent = '未连接本机服务';
         el.npMeta.textContent = '播放需要 tools/serve.py 提供代理';
@@ -6091,8 +6182,8 @@
     return n > 1 ? n + ' 个分P' : fmtDur(p.duration);
   }
 
-  function loadStatus(refresh) {
-    if (statusState.loading) return;
+  function loadStatus(refresh, done) {
+    if (statusState.loading) { if (done) done(true); return; }
     statusState.loading = true;
     el.statusLoading.hidden = false;
     el.statusLoading.textContent = '正在获取最新状态…';
@@ -6111,6 +6202,7 @@
         statusState.data = d;
         statusState.loading = false;
         renderStatus();
+        if (done) done(true);
       })
       .catch(function (e) {
         clearTimeout(timer);
@@ -6121,6 +6213,7 @@
           + '<br><br>请确认通过 <code>启动.bat</code> 打开页面（本机服务未启动时无法取数据）。'
           + '</div></div>';
         el.statusFoot.innerHTML = '<span>—</span>';
+        if (done) done(false);
       });
   }
 
@@ -6256,8 +6349,8 @@
     el.loginStatus.textContent = '正在获取二维码…';
     el.btnLogout.hidden = true;
 
-    fetch('/api/login/qrcode').then(function (r) { return r.json(); }).then(function (d) {
-      if (d.error) { el.loginStatus.textContent = '获取二维码失败：' + d.error; return; }
+    getJSONTimeout('/api/login/qrcode', 12000).then(function (d) {
+      if (d.error) { el.loginStatus.textContent = '获取二维码失败：' + d.error + '（再点一次可以重试）'; return; }
       el.loginQr.innerHTML = '';
       try {
         new QRCode(el.loginQr, {
@@ -6408,6 +6501,13 @@
       .catch(function () { scState.timer = setTimeout(scPoll, 2500); });
   }
 
+  /* 高强度识别：抽帧间隔 5 秒 → 2.5 秒（帧数翻倍，耗时约 2 倍）。
+     歌与歌挨得很近、或只切到一半的场次用它；开关状态记在本机。 */
+  function scDeep() {
+    var cb = document.getElementById('songcut-deep');
+    return !!(cb && cb.checked);
+  }
+
   function scStart() {
     var seg = currentSeg();
     if (!seg) { pvToast('还没有正在播放的场次'); return; }
@@ -6433,7 +6533,8 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ bvid: seg.bvid, cid: seg.cid, station: ST || '',
-                             dur: dur })
+                             dur: dur,
+                             deep: scDeep() ? 1 : 0 })
     }).then(function (r) {
       return r.json().then(function (d) { return { ok: r.ok, d: d }; });
     }).then(function (x) {
@@ -8233,6 +8334,15 @@
     if (el.btnOpenSongcut) el.btnOpenSongcut.addEventListener('click', openSongcut);
     bindRecorder();
     if (el.scRun) el.scRun.addEventListener('click', scStart);
+    /* 自动歌切：高强度识别的勾选状态记在本机（默认关） */
+    var scDeepCb = document.getElementById('songcut-deep');
+    if (scDeepCb && scDeepCb.getAttribute('data-bound') !== '1') {
+      scDeepCb.setAttribute('data-bound', '1');
+      scDeepCb.checked = store.get('xl_sc_deep', false) === true;
+      scDeepCb.addEventListener('change', function () {
+        store.set('xl_sc_deep', !!scDeepCb.checked);
+      });
+    }
     if (el.scApply) el.scApply.addEventListener('click', scApply);
     if (el.scClose) el.scClose.addEventListener('click', closeSongcut);
     if (el.scList) {
@@ -8770,13 +8880,36 @@
       refreshStatus();
       setInterval(tick, CFG.tickMs);
 
-      // 状态按钮的红点：页面加载后先静静问一次开播状态；
-      // 之后每分钟轮询一次，只在「在播」或有新投稿时亮起来 —— 不做弹窗骚扰。
-      loadStatus(false);
-      setInterval(function () {
-        if (statusState.open) return;   // 面板开着时由用户手动刷新，避免抢焦点
-        loadStatus(false);
-      }, 60000);
+      /* 状态按钮的红点 / 弹窗：**15 秒一轮**（用户要求），但不是死板的 15 秒：
+         · 错峰：每轮再加 0~4 秒随机抖动 —— 多开几个窗口、或同机跑两个实例时，
+           不会在同一秒一起打同一个接口（412 往往是"并发撞"出来的）；
+         · 防抖：上一轮还没回来就跳过；离上次成功不足 6 秒不发新请求；
+         · 退避：失败按 15→30→60→120→240 秒（封顶 5 分钟）翻倍，成功即归零；
+           412 冷却期内 B 站本来也会拒，退避能少撞几十次；
+         · 后台标签页暂停，切回来立刻补一次（避免"切回来还显示 20 分钟前的状态"）。 */
+      var STATUS_POLL = 15000;
+      var STATUS_MAX = 300000;
+      var statusFails = 0, statusLastAt = 0, statusTimer = 0;
+      function statusSchedule(ms) {
+        var base = ms || Math.min(STATUS_POLL * Math.pow(2, statusFails), STATUS_MAX);
+        var wait = base + Math.round(Math.random() * Math.min(4000, base * 0.25));
+        if (statusTimer) clearTimeout(statusTimer);
+        statusTimer = setTimeout(statusPoll, wait);
+      }
+      function statusPoll() {
+        if (document.hidden) { statusSchedule(STATUS_POLL); return; }     // 后台不轮
+        if (Date.now() - statusLastAt < 6000) { statusSchedule(6000); return; }
+        loadStatus(false, function (ok) {
+          statusLastAt = Date.now();
+          statusFails = ok ? 0 : Math.min(statusFails + 1, 5);
+          statusSchedule();
+        });
+      }
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden && Date.now() - statusLastAt > STATUS_POLL) statusPoll();
+      });
+      loadStatus(false, function (ok) { statusLastAt = Date.now(); statusFails = ok ? 0 : 1; });
+      statusSchedule();
     });
   }
 
@@ -8813,8 +8946,8 @@
         setTimeout(openBulk, 300);
         return;
       }
-      fetch('/api/login/qrcode').then(function (r) { return r.json(); }).then(function (d) {
-        if (d.error) { status.textContent = '获取二维码失败：' + d.error; return; }
+      getJSONTimeout('/api/login/qrcode', 12000).then(function (d) {
+        if (d.error) { status.textContent = '获取二维码失败：' + d.error + '（再点一次可以重试）'; return; }
         try {
           new QRCode(qr, {text: d.url, width: 152, height: 152,
             colorDark: '#000000', colorLight: '#ffffff',
@@ -9187,7 +9320,14 @@
         bulk.busy = true;
         bulkSync();
         if (bulkStat) bulkStat.textContent = '正在添加 ' + mids.length + ' 位…';
-        postJSON('/api/stations/bulk', { mids: mids }).then(function (d) {
+        /* 连资料一起发：关注列表里已经有昵称/头像/房间号，服务端不必再问 B 站。
+           被限流（412）时这一手是「还能不能把直播间加进来」的关键。 */
+        var people = bulk.list.filter(function (p0) {
+          return bulk.sel[p0.mid];
+        }).map(function (p0) {
+          return { mid: p0.mid, uname: p0.uname || '', face: p0.face || '', room: p0.room || '' };
+        });
+        postJSON('/api/stations/bulk', { mids: mids, people: people }).then(function (d) {
           bulk.busy = false;
           if (d.error) {
             if (bulkStat) bulkStat.textContent = d.error;
@@ -11950,6 +12090,13 @@
           }).join('');
           sel.value = String(cell._qn || d.current_qn || d.qualities[0].qn);
         }
+        /* 状态查不到 ≠ 没开播：这一格若已经在播，绝不能把遮罩拉上来挡住画面；
+           没画面的格子只把文案改成「暂时不可用」，下一次刷新会再试。 */
+        if (d && d.unknown) {
+          if (!cell._p) offline('开播状态暂时不可用（B 站限流）');
+          else if (stateEl && !cell._title) stateEl.textContent = '直播中';
+          return;
+        }
         if (!d || !d.living) {
           cell._manual = false;          // 手动重连碰到「没开播」：这不是重连成功
           offline(d && d.title ? ('未开播 · ' + d.title) : '未开播');
@@ -13356,6 +13503,7 @@
               if (/412|限流|banned/.test(d2.error)) limited = true;
               return;                            // 单路失败：保留原状态，别误报未开播
             }
+            if (d2.unknown) { errN++; return; }   // 同上：查不到不等于没播
             var st = cell.querySelector('[data-role="state"]');
             var ov = cell.querySelector('.ms-off');
             var sub = cell.querySelector('.ms-off-sub');

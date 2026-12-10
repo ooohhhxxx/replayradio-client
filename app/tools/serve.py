@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.49"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.54"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2007,12 +2007,19 @@ def api_feedback_reveal(obj):
 # 主站撞了 412，把没被限的直播域请求也一起拦掉 → 直播间显示"未开播"、画面全黑。
 _BAN = {"until": 0.0, "strikes": 0}        # api.bilibili.com（主站）
 _BAN_LIVE = {"until": 0.0, "strikes": 0}   # api.live.bilibili.com（直播）
+# 登录/扫码走 passport.bilibili.com：它是独立的风控域，实测主站 412 时它照样正常。
+# 以前 passport 被归到主站那个桶，于是「关注列表一撞 412，扫码登录的二维码也跟着取不到」。
+_BAN_PASSPORT = {"until": 0.0, "strikes": 0}
 
 
 def _ban_of(url):
-    """按 URL 归属选冷却桶。直播域单独计，互不牵连。"""
+    """按 URL 归属选冷却桶。直播域 / 登录域各自独立，互不牵连。"""
     h = (urllib.parse.urlparse(url).hostname or "")
-    return _BAN_LIVE if h.endswith("live.bilibili.com") else _BAN
+    if h.endswith("live.bilibili.com"):
+        return _BAN_LIVE
+    if h.startswith("passport.") or h.startswith("account."):
+        return _BAN_PASSPORT
+    return _BAN
 BAN_COOLDOWN = 120        # 第一次撞 412 的冷却（秒）
 # ⚠️ 但 B 站的实际封禁往往有**几十分钟**，固定 120 秒会造成一个死循环：
 #    到一个半小时点 → 试探一次又 412 → 再锁 120 秒 → 用户看到"倒计时结束但限流没结束"。
@@ -2039,9 +2046,14 @@ def ban_left(url="https://api.bilibili.com/"):
 META_QPS = 6.0
 META_BURST = 12
 META_CACHE_TTL = 3.0
+# 冷却到期后的「半开探测」：同一个域每 5 秒只放 1 个请求去试，其余请求直接失败。
+# 没有它的话，监控室 6 路会在冷却结束的同一瞬间一起撞上去 —— strikes 从 1 直接跳到 6，
+# 指数退避一次就封顶 30 分钟，界面看起来就是「限流墙永远拆不掉」。
+BAN_PROBE_GAP = 5.0
 _META_LOCK = threading.Lock()
 _META_BUCKET = [float(META_BURST), time.time()]
 _META_CACHE = {}            # url -> (ts, data)
+_BAN_PROBE = {}             # netloc -> 上次放行探测的时刻
 
 
 def _meta_throttle():
@@ -2094,16 +2106,26 @@ def _bili_fetch(url, referer, sess, timeout, no_buvid=False):
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
-def bili_get(url, referer=REFERER, timeout=25, fallback_anon=False):
+def bili_get(url, referer=REFERER, timeout=25, fallback_anon=False, bypass_ban=False):
     """打 B 站接口 —— 所有 B 站元数据请求都从这里出去（18 处调用），风控策略集中在这里。
 
-    关于 412（B 站风控限流），这里做两件事：
+    关于 412（B 站风控限流），这里做三件事：
       ① **任何** 412 都记冷却。原来只有「带登录态 + fallback_anon」才记，
          于是列表 / 歌单这类接口撞了不记、继续撞 —— 而 412 的惩罚是按**持续请求**
          累加的，越撞恢复越慢。这是"歌单老是撞限流"的主要成因。
-      ② 冷却期内**非取流**请求直接快速失败（带剩余秒数），不再去撞。
-         取流必须放行，否则播放会断 —— 用 `fallback_anon=True` 当这个标志
-         （它本来就是"取流/直播"那几处在用）。
+      ② 冷却期内**所有**请求都快速失败（带剩余秒数），包括 fallback_anon。
+         以前放行 fallback_anon 是「换匿名再试」，但实测匿名请求同样 412（封的是 IP +
+         接口，不是 Cookie），放行只是**多撞一次**、把惩罚窗口越撑越长。
+         冷却期真正该做的事是「不发请求」：让上层用上一次已知状态兜底（见
+         `_live_room_info` / `fetch_live_for` 里的 stale 分支）。
+      ③ 冷却到期后**半开**：同一个域每 BAN_PROBE_GAP 秒只放 1 个请求去探，
+         成功就整体恢复，失败继续冷却。否则监控室 6 路会在同一瞬间并发重试，
+         strikes 一次涨 6 级、退避直接封顶。
+
+    `bypass_ban=True` 只给**取流地址**用（playUrl / getRoomPlayInfo）：它们是 412 的
+    受害者，不是肇事者（每房间一分钟一次，还有自己的 60 秒缓存）。把整域冷却用在
+    它们身上，结果是「状态接口被限 → 连正在播的房间也取不到新地址 → 画面起不来」。
+    豁免请求撞了 412 **不记账**，免得一次取流把退避翻倍。
 
     ⚠️ 这里不做「绕过」：不换 UA/指纹、不轮换代理、不重放 wbi 签名。
        那类做法违反平台规则、且随对方改版立刻失效；真正有效的是**降密度 + 退避**。
@@ -2111,23 +2133,35 @@ def bili_get(url, referer=REFERER, timeout=25, fallback_anon=False):
     s = sessdata()
     ban = _ban_of(url)              # ⚠️ 按域取冷却桶：主站被限不该拦直播域
     cooling = time.time() < ban["until"]
-    if s and fallback_anon and cooling:
-        s = ""                      # 冷却期内直接匿名，别再去撞风控
-    if not fallback_anon and cooling:
-        raise RuntimeError("B 站风控冷却中，约 %d 秒后再试（刚才有请求被限流 412）。"
-                           "这期间界面上部分内容会加载失败，等冷却结束会自动恢复。"
-                           % max(1, int(ban["until"] - time.time())))
-    # 元数据请求：先查 3 秒短缓存（短时间内重复打同一接口，多半是页面在重复拉）
-    cacheable = not fallback_anon
+    # 元数据请求：先查 3 秒短缓存（短时间内重复打同一接口，多半是页面在重复拉）。
+    # ⚠️ 这一步必须在冷却判断**之前**：冷却期里同一接口的重复调用（6 路格子各问一次）
+    #    本来可以由缓存直接回答，放到冷却后面等于把已有的答案也丢掉。
+    cacheable = not fallback_anon and not bypass_ban
     if cacheable:
         with _META_LOCK:
             hit = _META_CACHE.get(url)
         if hit and (time.time() - hit[0]) < META_CACHE_TTL:
             return hit[1]
+    if cooling and not bypass_ban:
+        raise RuntimeError("B 站风控冷却中，约 %d 秒后再试（刚才有请求被限流 412）。"
+                           "这期间界面上部分内容会加载失败，等冷却结束会自动恢复。"
+                           % max(1, int(ban["until"] - time.time())))
+    # 半开探测：冷却刚结束时只放一个请求过去，其余并发请求立刻失败，
+    # 避免「6 路同时重试 → strikes 一次跳 6 级」。
+    if ban["strikes"] and not bypass_ban:
+        netloc = urllib.parse.urlparse(url).netloc
+        with _META_LOCK:
+            last = _BAN_PROBE.get(netloc, 0.0)
+            now = time.time()
+            if now - last < BAN_PROBE_GAP:
+                raise RuntimeError("B 站风控刚恢复，正在逐个探活，请稍后再试。")
+            _BAN_PROBE[netloc] = now
+    if cacheable:
         _meta_throttle()             # 再取一个令牌；取流不走这里
     try:
         r = _bili_fetch(url, referer, s, timeout)
         ban["strikes"] = 0           # 成功一次就把退避归零：说明封禁真的过去了
+        ban["until"] = 0.0
         if cacheable:
             with _META_LOCK:
                 _META_CACHE[url] = (time.time(), r)
@@ -2137,7 +2171,7 @@ def bili_get(url, referer=REFERER, timeout=25, fallback_anon=False):
                         _META_CACHE.pop(k, None)
         return r
     except urllib.error.HTTPError as e:
-        if e.code == 412:
+        if e.code == 412 and not bypass_ban:
             # 上一次冷却已结束才算「新一轮」，免得每次重试都往日志里刷一行。
             fresh = time.time() >= ban["until"]
             ban["strikes"] = (ban["strikes"] or 0) + 1
@@ -2147,9 +2181,18 @@ def bili_get(url, referer=REFERER, timeout=25, fallback_anon=False):
                 print("[bili] %s 撞上 B 站限流（412），第 %d 次，冷却 %d 秒（上限 %d）%s"
                       % ("直播域" if ban is _BAN_LIVE else "主站域",
                          ban["strikes"], wait, BAN_MAX,
-                         "；取流改匿名重试" if (s and fallback_anon) else ""))
+                         "；改匿名重试一次" if (s and fallback_anon) else ""))
+            # 匿名重试只留「刚撞上的这一次」：实测部分场景下封的是 Cookie 而不是 IP，
+            # 换匿名能救回来（2026-10-10）。成功就立刻解除冷却；
+            # 失败则把最初的 412 抛出去 —— 不能让上层误以为还有一条路可走。
             if s and fallback_anon:
-                return _bili_fetch(url, referer, "", timeout)
+                try:
+                    r = _bili_fetch(url, referer, "", timeout)
+                except Exception:
+                    raise e
+                ban["strikes"] = 0
+                ban["until"] = 0.0
+                return r
         raise
 
 
@@ -2859,11 +2902,14 @@ def api_songcut_start(obj):
         return 400, {"error": "缺少有效的 bvid / cid"}
     if seg_ffmpeg() == "":
         return 400, {"error": "本机没找到 ffmpeg，无法抽帧"}
+    # 高强度模式：抽帧间隔 5 秒 → 2.5 秒（帧数翻倍）。歌挨得近的场次误切会明显减少，
+    # 代价是耗时约 2 倍 —— 所以做成用户显式勾选，不默认开。
+    deep = str(obj.get("deep") or "").lower() in ("1", "true", "yes")
     try:
-        step = float(obj.get("step") or SONG_STEP_DEFAULT)
+        step = float(obj.get("step") or (2.5 if deep else SONG_STEP_DEFAULT))
     except (TypeError, ValueError):
-        step = SONG_STEP_DEFAULT
-    step = max(3.0, min(15.0, step))
+        step = 2.5 if deep else SONG_STEP_DEFAULT
+    step = max(2.0 if deep else 3.0, min(15.0, step))
     region = str(obj.get("region") or "songline")
     if region not in ("songline", "center", "right-top"):
         region = "songline"
@@ -5779,6 +5825,13 @@ def api_live_wheel_status():
 DEFAULT_LIVE_QN = 250          # 超清。原画(10000)带宽太大，直播默认不抢它
 LIVE_URL_CACHE = {}            # room -> {at, qn, url, qualities, current_qn}
 LIVE_URL_TTL = 60              # 流地址带时效，缓存一分钟，别频繁打接口
+# 412 冷却期的兜底：旧地址通常还能用（playUrl 给的真实有效期远长于 60 秒）。
+# 宁可让播放器去试一个可能过期的地址，也别直接 502 —— 后者会立刻把正在播的格子弹掉。
+LIVE_URL_STALE_TTL = 900
+# 取流失败也要记一小会儿：未开播的房间每 3 秒被看门狗重试一次，每次都会连一趟 CDN，
+# 白白多出一堆 404 请求。30 秒内直接复用失败结果，到期再试。
+_LIVE_URL_FAIL = {}            # room -> (ts, msg)
+LIVE_URL_FAIL_TTL = 30.0
 
 
 def live_play_url(room, qn):
@@ -5794,15 +5847,32 @@ def live_play_url(room, qn):
     c = LIVE_URL_CACHE.get(room)
     if c and c["qn"] == qn and now - c["at"] < LIVE_URL_TTL:
         return c
+    stale = bool(c and c["qn"] == qn and now - c["at"] < LIVE_URL_STALE_TTL)
+    f = _LIVE_URL_FAIL.get(room)
+    if f and now - f[0] < LIVE_URL_FAIL_TTL:      # 刚试过、失败了：别再去撞
+        if stale:
+            old = dict(c)
+            old["stale"] = True
+            return old
+        raise RuntimeError(f[1])
     url = ("https://api.live.bilibili.com/room/v1/Room/playUrl?cid=%s&qn=%s"
            "&platform=web&ptype=8" % (urllib.parse.quote(room), urllib.parse.quote(str(qn))))
-    d = bili_get(url, "https://live.bilibili.com/%s" % room, fallback_anon=True)
-    if d.get("code") != 0:
-        raise RuntimeError("B 站返回 code=%s" % d.get("code"))
-    data = d.get("data") or {}
-    media = ((data.get("durl") or [{}])[0]).get("url") or ""
-    if not media:
-        raise RuntimeError("没有取到直播流地址（可能刚下播）")
+    try:
+        d = bili_get(url, "https://live.bilibili.com/%s" % room,
+                     fallback_anon=True, bypass_ban=True)
+        if d.get("code") != 0:
+            raise RuntimeError("B 站返回 code=%s" % d.get("code"))
+        data = d.get("data") or {}
+        media = ((data.get("durl") or [{}])[0]).get("url") or ""
+        if not media:
+            raise RuntimeError("没有取到直播流地址（可能刚下播）")
+    except Exception as e:
+        _LIVE_URL_FAIL[room] = (time.time(), str(e)[:60])
+        if stale:
+            old = dict(c)
+            old["stale"] = True
+            return old
+        raise
     c = {"at": now, "qn": qn, "url": media,
          "current_qn": data.get("current_qn") or qn,
          "qualities": [{"qn": q["qn"], "desc": q["desc"]}
@@ -5822,6 +5892,13 @@ LIVE_HLS_TTL = 60
 
 _LIVE_INFO_CACHE = {}          # room -> (ts, data)
 LIVE_INFO_TTL = 15.0           # 开播状态 15 秒内不重复问接口
+# 冷却期的兜底：半小时内最后一次**真实**状态。412 期间接口打不通，
+# 用「上次已知」比直接判「未开播」可靠得多（后者会让监控室整墙变黑、直播间显示没开播）。
+LIVE_INFO_STALE_TTL = 1800.0
+# 失败也记一小会儿：这个接口是监控室与直播间的**唯一状态源**（另一个已被 412 打瘫），
+# 冷却期如果每 15 秒、每个房间各撞一次，只会把惩罚窗口越撑越长。
+_LIVE_INFO_FAIL = {}           # room -> (ts, msg)
+LIVE_INFO_FAIL_TTL = 30.0
 
 
 def _live_room_info(room):
@@ -5831,31 +5908,61 @@ def _live_room_info(room):
        每一路都各打一次 get_info —— 6 路连点 5 次就是 30 次 B 站请求，
        这正是 412 的主要来源。开播/下播不会在 15 秒尺度内反复横跳，
        缓存对「及时性」没有可感知影响，但能把连点压成 1 次。
+
+    ⚠️ 失败时回退到 stale（≤30 分钟）：412 冷却期这个接口也打不通，
+       若直接抛错，上层只能把这一路判成「未开播 / 连接失败」——
+       实测就是这么把整面墙弄黑的。stale 数据带 `stale: True`，前端据此显示提示。
     """
     room = str(room or "")
     now = time.time()
     hit = _LIVE_INFO_CACHE.get(room)
     if hit and now - hit[0] < LIVE_INFO_TTL:
         return hit[1]
-    d = bili_get("%s?room_id=%s" % (LIVE_ROOM_INFO_API, urllib.parse.quote(room)),
-                 "https://live.bilibili.com/%s" % room, fallback_anon=True)
-    if d.get("code") != 0:
-        raise RuntimeError("直播间信息 code=%s" % d.get("code"))
-    x = d.get("data") or {}
-    if not str(x.get("room_id") or "").isdigit():
-        raise RuntimeError("直播间不存在")
+
+    def _old():
+        if hit and now - hit[0] < LIVE_INFO_STALE_TTL:
+            o = dict(hit[1])
+            o["stale"] = True
+            return o
+        return None
+
+    f = _LIVE_INFO_FAIL.get(room)
+    if f and now - f[0] < LIVE_INFO_FAIL_TTL:      # 刚失败过：先给旧的，别连撞
+        o = _old()
+        if o is not None:
+            return o
+        raise RuntimeError(f[1])
     try:
-        start = int(x.get("live_time") or 0)
-    except (TypeError, ValueError):
-        start = 0
-    out = {"uid": str(x.get("uid") or ""), "room_id": str(x.get("room_id") or room),
-           "living": int(x.get("live_status") or 0) == 1,
-           "title": x.get("title") or "", "area": x.get("area_name") or "",
-           "cover": x.get("keyframe") or x.get("user_cover") or "",
-           "online": int(x.get("online") or 0), "start": start}
+        # bypass_ban：整域冷却会把这条**唯一还能用**的状态链路一起拦掉（实测
+        # get_status_info_by_uids 412 时 get_info 仍 code=0）。它的调用密度由上面的
+        # 15 秒缓存控制，撞了 412 也不记退避（见 bili_get 的 bypass_ban 说明）。
+        d = bili_get("%s?room_id=%s" % (LIVE_ROOM_INFO_API, urllib.parse.quote(room)),
+                     "https://live.bilibili.com/%s" % room,
+                     fallback_anon=True, bypass_ban=True)
+        if d.get("code") != 0:
+            raise RuntimeError("直播间信息 code=%s" % d.get("code"))
+        x = d.get("data") or {}
+        if not str(x.get("room_id") or "").isdigit():
+            raise RuntimeError("直播间不存在")
+        try:
+            start = int(x.get("live_time") or 0)
+        except (TypeError, ValueError):
+            start = 0
+        out = {"uid": str(x.get("uid") or ""), "room_id": str(x.get("room_id") or room),
+               "living": int(x.get("live_status") or 0) == 1,
+               "title": x.get("title") or "", "area": x.get("area_name") or "",
+               "cover": x.get("keyframe") or x.get("user_cover") or "",
+               "online": int(x.get("online") or 0), "start": start}
+    except Exception as e:
+        _LIVE_INFO_FAIL[room] = (time.time(), str(e)[:60])
+        o = _old()
+        if o is not None:
+            return o
+        raise
     _LIVE_INFO_CACHE[room] = (now, out)
-    if len(_LIVE_INFO_CACHE) > 80:             # 房间数是常驻的少量，顺手清过期的
-        for k in [k2 for k2, v in _LIVE_INFO_CACHE.items() if now - v[0] > LIVE_INFO_TTL]:
+    if len(_LIVE_INFO_CACHE) > 80:            # 房间数是常驻的少量，顺手清过期的
+        for k in [k2 for k2, v in _LIVE_INFO_CACHE.items()
+                  if now - v[0] > LIVE_INFO_STALE_TTL]:
             _LIVE_INFO_CACHE.pop(k, None)
     return out
 
@@ -5874,14 +5981,24 @@ def _live_hls_url(room, qn):
     url = (LIVE_PLAYINFO_API + "?room_id=%s&protocol=0,1&format=0,1,2&codec=0,1"
            "&qn=%s&platform=web&ptype=8&dolby=5&panorama=1"
            % (urllib.parse.quote(room), urllib.parse.quote(str(qn))))
-    d = bili_get(url, "https://live.bilibili.com/%s" % room, fallback_anon=True)
+    d = bili_get(url, "https://live.bilibili.com/%s" % room,
+                 fallback_anon=True, bypass_ban=True)
     if d.get("code") != 0:
         raise RuntimeError("新版取流 code=%s" % d.get("code"))
     p = (((d.get("data") or {}).get("playurl_info") or {}).get("playurl") or {})
     desc = {int(g.get("qn") or 0): g.get("desc") or ""
             for g in (p.get("g_qn_desc") or [])}
+    best = None
     for st in (p.get("stream") or []):
+        # ⚠️ 只看 http_hls。以前这里按「第一个 avc」取，而 stream[0] 常常是
+        #    http_stream/flv —— 于是所谓"HLS 兜底"拿回来的还是同一个 FLV 地址，
+        #    FLV 打不开的房间就永远兜不到 HLS（HLS / fMP4 房间黑屏的根因）。
+        if str(st.get("protocol_name") or "") != "http_hls":
+            continue
         for fm in (st.get("format") or []):
+            kind = str(fm.get("format_name") or "")
+            # fMP4（新版房间主流，起播更快）优先，其次 TS
+            rank = 0 if kind == "fmp4" else (1 if kind == "ts" else 2)
             for co in (fm.get("codec") or []):
                 if str(co.get("codec_name") or "") != "avc":
                     continue
@@ -5889,17 +6006,19 @@ def _live_hls_url(room, qn):
                 base = co.get("base_url") or ""
                 if not infos or not base:
                     continue
+                if best is not None and rank >= best[0]:
+                    continue
                 u = infos[0]
-                full = (u.get("host") or "") + base + (u.get("extra") or "")
-                cur = int(co.get("current_qn") or qn)
-                acc = [int(x) for x in (co.get("accept_qn") or []) if str(x).isdigit()]
-                out = {"at": now, "qn": qn, "kind": "hls", "url": full,
-                       "current_qn": cur,
-                       "qualities": [{"qn": q, "desc": desc.get(q) or str(q)}
-                                     for q in acc]}
-                _LIVE_HLS_CACHE[room] = out
-                return out
-    raise RuntimeError("新版取流没有可用的 H.264 通道")
+                best = (rank, (u.get("host") or "") + base + (u.get("extra") or ""), kind,
+                        int(co.get("current_qn") or qn),
+                        [int(x) for x in (co.get("accept_qn") or []) if str(x).isdigit()])
+    if best is None:
+        raise RuntimeError("新版取流没有可用的 H.264 通道")
+    _rank, full, kind, cur, acc = best
+    out = {"at": now, "qn": qn, "kind": kind, "url": full, "current_qn": cur,
+           "qualities": [{"qn": q, "desc": desc.get(q) or str(q)} for q in acc]}
+    _LIVE_HLS_CACHE[room] = out
+    return out
 
 
 def _fill_live_stream(out, room, qn):
@@ -5944,7 +6063,7 @@ FOLLOW_PAGE_RETRY = 2            # 单页失败重试次数（0.6s / 1.2s 退避
 # 但请求数从 32 降到 11（1588 个关注）。⚠️ 别只看「返回条数 < 请求条数」就
 # 以为被截断：没有直播间的账号本来就不返回（50 个里实测回 45 个）。
 FOLLOW_BATCH = 150
-FOLLOW_WORKERS = 6               # 并发度：翻页与开播状态共用
+FOLLOW_WORKERS = 3               # 并发度：翻页与开播状态共用（6 → 3，412 的主要来源之一）
 FOLLOW_LIVE_TTL = 120            # 在播列表：两分钟内算新鲜
 FOLLOW_UIDS_TTL = 1800           # 关注关系变化很慢，uid 名单缓存半小时
 # 落盘缓存：进程重启后第一次进监控室也不必干等（实测冷启动约 1.2 秒）。
@@ -5977,9 +6096,29 @@ def _follow_json(url, referer):
     s = sessdata()
     if s:
         hdrs["Cookie"] = "SESSDATA=%s" % s
-    with cached_get(url, hdrs, timeout=25) as r:
-        status = getattr(r, "status", 200)
-        body = r.read()
+    # ⚠️ 这条链路原来是「自己拼请求、绕开 bili_get」的：既没有令牌桶（一次刷 30 条关注
+    #    就是 30 个并发出去），撞了 412 也不记账 —— 于是 B 站那边看我们一直在持续请求，
+    #    越撞恢复越慢。现在与其它接口共用同一个令牌桶与冷却记账。
+    ban = _ban_of(url)
+    left = time.time() - float(ban.get("until") or 0)
+    if left < 0:
+        raise RuntimeError("B 站风控冷却中，约 %d 秒后再试" % max(1, int(-left)))
+    _meta_throttle()
+    try:
+        with cached_get(url, hdrs, timeout=25) as r:
+            status = getattr(r, "status", 200)
+            body = r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 412:
+            fresh = time.time() >= float(ban.get("until") or 0)
+            ban["strikes"] = (ban.get("strikes") or 0) + 1
+            wait = min(BAN_COOLDOWN * (2 ** (ban["strikes"] - 1)), BAN_MAX)
+            ban["until"] = time.time() + wait
+            if fresh:
+                print("[follow] 撞上 B 站限流（412），第 %d 次，冷却 %d 秒"
+                      % (ban["strikes"], wait))
+        raise RuntimeError("HTTP %d" % e.code)
+    ban["strikes"] = 0                      # 成功一次就归零
     if status >= 400:
         # 412 是 B 站风控：抛错让上层「留旧数据」，不要把它当成「一个在播都没有」
         raise RuntimeError("HTTP %d" % status)
@@ -6674,6 +6813,11 @@ def _follow_live_fetch(force_uids=False):
        对比旧数据看起来就像「大家都下播了」，会被当成正常结果写进缓存。
        以前只在「所有批都失败」时才抛，单批失败会被静默吞掉。
     """
+    left = ban_left("https://api.live.bilibili.com/")
+    if left > 0:
+        # 冷却期里每一批都会立刻被拒 —— 与其打 30 次空枪、把「有几批失败」这种
+        # 误导性的错误抛给界面，不如直接说清楚，并让上层用上一次的结果兜住。
+        raise RuntimeError("B 站限流冷却中，约 %d 秒后再试" % int(left))
     uids = _following_uids()
     batches = [uids[i:i + FOLLOW_BATCH] for i in range(0, len(uids), FOLLOW_BATCH)]
     live = []
@@ -6882,6 +7026,20 @@ def api_stations_bulk(obj):
             mids.append(x)
     if not mids:
         return 400, {"error": "选中的条目不是有效 UID"}
+    # 前端把关注列表里的资料（昵称/头像/房间号）一起带上来 —— 那些数据本来就来自
+    # 同一个关注列表，再问一次 B 站没有意义；被限流时反而是唯一能用的来源。
+    supplied = {}
+    for p0 in (obj.get("people") or []):
+        if not isinstance(p0, dict):
+            continue
+        pm = str(p0.get("mid") or "").strip()
+        if not pm.isdigit():
+            continue
+        room = str(p0.get("room") or "").strip()
+        if room.isdigit() and room != "0":
+            supplied[pm] = {"room": room,
+                            "uname": str(p0.get("uname") or "")[:128],
+                            "face": str(p0.get("face") or "")[:512]}
     if len(mids) > 40:
         return 400, {"error": "一次最多添加 40 位"}
     doc = _stations_doc_read()
@@ -6890,32 +7048,40 @@ def api_stations_bulk(obj):
     todo = [m for m in mids if m not in exist]
     skipped = [m for m in mids if m in exist]
     data = {}
-    for i in range(0, len(todo), FOLLOW_BATCH):
-        batch = todo[i:i + FOLLOW_BATCH]
+    # 只查「前端没给房间号」的那几位；全都有就不打接口（412 冷却期也能加）
+    ask = [m for m in todo if m not in supplied]
+    for i in range(0, len(ask), FOLLOW_BATCH):
+        batch = ask[i:i + FOLLOW_BATCH]
         q = "&".join("uids[]=%s" % u for u in batch)
         try:
             d = _follow_json("https://api.live.bilibili.com/room/v1/Room/"
                              "get_status_info_by_uids?%s" % q,
                              "https://live.bilibili.com/")
+            if d.get("code") != 0:
+                raise RuntimeError("code=%s" % d.get("code"))
+            data.update(d.get("data") or {})
         except Exception as e:
-            return 502, {"error": "取主播资料失败：%s" % str(e)[:80]}
-        if d.get("code") != 0:
-            return 502, {"error": "取主播资料 code=%s" % d.get("code")}
-        data.update(d.get("data") or {})
+            # 以前这里直接 502，把整批都拒掉 —— 于是「被限流时一个都加不进来」。
+            # 现在只影响没有资料来源的那几位，剩下的照常添加。
+            print("[stations] 批量添加取资料失败：%s" % str(e)[:80])
+            break
     added, failed = [], []
     for mid in todo:
         info = data.get(mid) or {}
-        room = str(info.get("room_id") or "")
+        given = supplied.get(mid) or {}
+        room = str(info.get("room_id") or given.get("room") or "")
         if not room or room == "0":
-            failed.append({"mid": mid, "error": "这个账号没有直播间"})
+            # 查询失败（多为 412）与「确实没有直播间」要分开说，否则用户以为对方没开播
+            failed.append({"mid": mid, "error": "取不到直播间资料（可能被限流），稍后再试"
+                           if mid not in data else "这个账号没有直播间"})
             continue
         if len(items) >= MAX_STATIONS:
             failed.append({"mid": mid, "error": "最多 %d 位主播" % MAX_STATIONS})
             continue
-        name = str(info.get("uname") or ("主播 " + mid))[:128]
+        name = str(info.get("uname") or given.get("uname") or ("主播 " + mid))[:128]
         items.append({"id": mid, "mid": mid, "main": not items,
                       "name": name, "short": name, "room": room,
-                      "face": str(info.get("face") or "")[:512]})
+                      "face": str(info.get("face") or given.get("face") or "")[:512]})
         added.append({"mid": mid, "name": name})
     if added:
         doc["stations"] = items
@@ -8416,12 +8582,46 @@ def api_live_batch(query):
                         "title": live.get("title") or "",
                         "online": live.get("online") or 0})
         except Exception as e:
-            out.append({"id": sid, "mid": sid, "error": bili_err(e)[:80]})
+            out.append({"id": sid, "mid": sid, "error": bili_err(e)[:80],
+                        "unknown": True})
     for r in rooms:
         d = playinfo_by_room(r)
         d["id"] = r
         out.append(d)
     return 200, {"ok": True, "list": out}
+
+
+def _probe_live_stream(room, qn):
+    """短探测：真的能吐出一个 FLV 头才认为「在播」，返回 playUrl 缓存项；否则 None。
+
+    ⚠️ 为什么不能只看「取到了地址」：playUrl 对**未开播**房间也常返回地址
+    （旧地址 / 上次直播的地址），把它当在播，前端就会去连一条 404 流 ——
+    表现是「状态写着直播中、画面黑、每 8 秒重连一次」，正是这次的故障形态。
+    探测读 9 字节就关，代价远小于一次误判导致的重连风暴。
+    """
+    try:
+        c = live_play_url(room, qn)
+        req = urllib.request.Request(c["url"], headers={
+            "User-Agent": UA, "Referer": "https://live.bilibili.com/%s" % room,
+            "Accept": "*/*",
+        })
+        r = urlopen(req, 6)
+        try:
+            head = r.read(9)
+        finally:
+            r.close()
+        if head[:3] == b"FLV":
+            return c
+    except Exception:
+        pass
+    # FLV 通道打不开：新版 HLS/fMP4 房间本来就没有 FLV（playUrl 报 19001012），
+    # 只要新版接口给了 H.264 地址就按「在播」处理。
+    try:
+        h = _live_hls_url(room, qn)
+    except Exception:
+        return None
+    return {"url": h["url"], "qn": qn, "current_qn": h.get("current_qn") or qn,
+            "qualities": h.get("qualities") or [], "hls": True}
 
 
 def api_live_playinfo(query):
@@ -8439,7 +8639,9 @@ def api_live_playinfo(query):
         try:
             live = fetch_live_for_cached(mid)
         except Exception as e:
-            return 502, {"error": "开播状态获取失败：%s" % bili_err(e)}
+            # 查不到 ≠ 没开播：回 200 + unknown，前端保留原画面而不是判「未开播」。
+            return 200, {"room_id": "", "mid": mid, "living": False, "unknown": True,
+                         "error": "开播状态获取失败：%s" % bili_err(e)}
         out = {"room_id": live.get("room_id") or "", "mid": mid}
         out.update(living=bool(live.get("living")), title=live.get("title") or "",
                    online=live.get("online") or 0, uname=live.get("uname") or "",
@@ -8453,20 +8655,22 @@ def api_live_playinfo(query):
     try:
         live = fetch_live()
     except Exception as e:
-        # 状态查不到（多为限流）：**别直接判"未开播"** —— 直接试一次取流，
-        # 能拿到地址就说明确实在播，前端也就能正常接管播放器。
+        # 状态查不到（多为限流）：**别直接判"未开播"** —— 先短探测一次取流，
+        # 真能出流就说明确实在播，前端也就能正常接管播放器。
         # 之前的写法在这里 return living=False，结果「状态被限流」被显示成「主播没播」，
         # 用户看到的就是"未开播 + 黑屏"（2026-10-24 实测）。
-        try:
-            c = live_play_url(cur_room(), DEFAULT_LIVE_QN)
+        # ⚠️ 但也不能只看「地址取到了」：未开播房间也会返回地址（甚至 404 的旧地址），
+        #    那样会把「没播」判成「在播」→ 前端连一条不存在的流、反复重连。
+        c = _probe_live_stream(cur_room(), DEFAULT_LIVE_QN)
+        if c:
             out.update(living=True, qualities=c.get("qualities") or [],
                        current_qn=c.get("current_qn") or DEFAULT_LIVE_QN,
                        error="开播状态查询失败（%s），但取流正常" % str(e)[:60])
             return 200, out
-        except Exception as e2:
-            out.update(living=False, error="开播状态获取失败：%s；取流也失败：%s"
-                       % (str(e)[:50], str(e2)[:50]))
-            return 200, out
+        # 探测也不行：这次是「未知」而不是「确认未开播」，用 unknown 让前端保留原画面。
+        out.update(living=False, unknown=True,
+                   error="开播状态获取失败：%s" % str(e)[:60])
+        return 200, out
     out.update(living=bool(live.get("living")), title=live.get("title") or "",
                online=live.get("online") or 0, uname=live.get("uname") or "",
                face=live.get("face") or "", cover=live.get("cover") or "",
@@ -8477,6 +8681,32 @@ def api_live_playinfo(query):
     return 200, out
 
 
+_OPEN_FAIL = {}                # room -> (ts, err)：取流失败短缓存
+OPEN_FAIL_TTL = 15.0
+
+
+class _HeadStream:
+    """探测时读掉的头几字节要补回去（上层按 read1/read 读，不能丢）。"""
+
+    def __init__(self, head, raw):
+        self._head = head or b""
+        self._raw = raw
+
+    def read(self, n=-1):
+        if self._head:
+            out, self._head = self._head, b""
+            return out
+        return self._raw.read(n)
+
+    read1 = read
+
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+
 def _open_live_stream(room, qn):
     """打开一路直播字节流：先 FLV（老接口），失败再 HLS→ffmpeg 转 FLV。
 
@@ -8484,21 +8714,41 @@ def _open_live_stream(room, qn):
     proc 是 HLS 转封装时的 ffmpeg 进程，FLV 直连时为 None。
     """
     room = str(room or "")
+    f = _OPEN_FAIL.get(room)
+    if f and time.time() - f[0] < OPEN_FAIL_TTL:
+        # 刚确认取不到（多半是没开播）：别让前端的 3 秒重连一轮一轮地打接口。
+        return None, None, f[1]
     try:
         media = live_play_url(room, qn)["url"]
         req = urllib.request.Request(media, headers={
             "User-Agent": UA, "Referer": "https://live.bilibili.com/%s" % room,
             "Accept": "*/*",
         })
-        return urlopen(req, 30), None, ""
+        r = urlopen(req, 15)
+        # ⚠️ 必须验 FLV 签名：CDN 有时回 200 + 一段错误页/空响应，直接当流用会
+        #    「连上了但永远黑屏」，而且永远不会走到下面的 HLS 兜底 —— HLS/fMP4
+        #    房间碰到过期 FLV 地址时就是这种表现。
+        head = r.read(9)
+        if head[:3] == b"FLV":
+            _OPEN_FAIL.pop(room, None)
+            return _HeadStream(head, r), None, ""
+        try:
+            r.close()
+        except Exception:
+            pass
+        raise RuntimeError("FLV 响应不是有效流（前 8 字节 %r）" % (head[:8],))
     except Exception as e1:
         try:
             h = _live_hls_url(room, qn)
         except Exception:
-            return None, None, "取直播流失败：%s" % bili_err(e1)
+            err = "取直播流失败：%s" % bili_err(e1)
+            _OPEN_FAIL[room] = (time.time(), err)
+            return None, None, err
         ff = seg_ffmpeg()
         if not ff:
-            return None, None, "取直播流失败：%s（且没有 ffmpeg 可转 HLS）" % bili_err(e1)
+            err = "取直播流失败：%s（且没有 ffmpeg 可转 HLS）" % bili_err(e1)
+            _OPEN_FAIL[room] = (time.time(), err)
+            return None, None, err
         try:
             from auto_segments import NO_WINDOW, HIDE_SI
         except Exception:
@@ -8511,7 +8761,10 @@ def _open_live_stream(room, qn):
                                     stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                     creationflags=NO_WINDOW, startupinfo=HIDE_SI)
         except OSError as e:
-            return None, None, "启动 ffmpeg 失败：%s" % e
+            err = "启动 ffmpeg 失败：%s" % e
+            _OPEN_FAIL[room] = (time.time(), err)
+            return None, None, err
+        _OPEN_FAIL.pop(room, None)
         return proc.stdout, proc, ""
 
 
@@ -8686,10 +8939,16 @@ def playinfo_by_room(room):
         meta = _live_room_info(room)
     except Exception as e:
         out["error"] = "开播状态获取失败：%s" % str(e)[:60]
+        # 连 stale 都没有：这是「查不到」，不是「确认没播」。前端据此保留原画面，
+        # 不要把遮罩拉上来（那会把正在播的画面挡掉）。
+        out["unknown"] = True
         return out
     out.update(mid=meta["uid"], room_id=meta["room_id"], living=meta["living"],
                title=meta["title"], area=meta["area"], cover=meta["cover"],
                online=meta["online"], start=meta["start"])
+    if meta.get("stale"):
+        # 状态是上一次的真实值（冷却期拿不到新的）：别当新鲜数据用，前端据此提示。
+        out["stale"] = True
     if not meta["living"]:
         return out
     _fill_live_stream(out, room, DEFAULT_LIVE_QN)
@@ -9403,6 +9662,7 @@ def _chat_worker(sid, room=None):
                 sock = _ws_handshake(host, port, "/sub", {
                     "Origin": "https://live.bilibili.com", "User-Agent": UA, "Cookie": ck})
                 st["worker"]["logged_err"] = ""      # 连上了：下次失败照常记日志
+                st["worker"].pop("last_note", None)  # 恢复后允许下次再提示一次「中断」
                 fails = 0                            # 连上就清零，退避不会一直累加
                 _ws_send(sock, _bili_pack(json.dumps({
                     "uid": self_uid(), "roomid": int(cur_room()), "proto_ver": 2,
@@ -9436,7 +9696,12 @@ def _chat_worker(sid, room=None):
                 if st["worker"]["error"] != st["worker"]["logged_err"]:
                     st["worker"]["logged_err"] = st["worker"]["error"]
                     print("[chat] %s 弹幕连接失败：%s" % (sid, st["worker"]["error"]))
-                _chat_broadcast(sid, {"type": "state", "text": "弹幕连接中断，正在重试…"})
+                # ⚠️ 只在「状态变化」时广播一次：以前每次失败都发一条，退避期里
+                #    界面就会堆出十几行一模一样的「弹幕连接中断，正在重试…」（用户截图）。
+                #    连上时把标记清掉，下次真断了还能再提示一次。
+                if st["worker"].get("last_note") != "down":
+                    st["worker"]["last_note"] = "down"
+                    _chat_broadcast(sid, {"type": "state", "text": "弹幕连接中断，正在重试…"})
             finally:
                 if sock:
                     try:
@@ -10799,7 +11064,10 @@ PAGES_SEEN = [False]             # 是否曾有页面连过（没有的话不许
 EXIT_TIMER = [None]
 SERVER_REF = [None]              # main() 里填，退出定时器要用
 PAGE_GRACE = 2.0                 # 收到 bye 后等这么久（刷新页面会在这个窗口内重新连上）
-PAGE_IDLE = 180.0                # 心跳兜底：这么久没动静就退出
+PAGE_IDLE = 1800.0               # 心跳兜底：30 分钟没动静才退出。
+# ⚠️ 原来是 180 秒 —— 后台标签页被 Chrome「冻结」后定时器整个停掉，
+#    页面还在、心跳却断了，于是服务自己退出，回来一刷新就是「端口不可达」。
+#    正常关页面走的是 pagehide 的 sendBeacon(/api/page/bye)，不受这里影响。
 # 还有分段没跑完时，关掉网页后最多再等这么久。
 # ⚠️ 原来是 1800（30 分钟）—— 而打开页面就会触发自动分段，等于「关掉网页后后台几乎总在撑」，
 #    用户看到的就是「退出网页了程序还没退」。用户明确要求「退出网页就直接关」，
@@ -11374,6 +11642,38 @@ STATUS_CACHE = {}
 STATUS_LOCK = threading.Lock()
 
 
+def _room_for_mid(mid):
+    """uid → 真实房间号。状态接口被限流时要改走 get_info，必须先拿到房间号。
+
+    取值顺序全是「已知/已缓存」的来源，**不发任何请求**：
+    当前主播 → 上次查到的状态 → 已经查过的房间 → 注册表 → 关注列表缓存。
+    """
+    mid = str(mid or "")
+    if not mid:
+        return ""
+    if mid == cur_mid() and cur_room():
+        return cur_room()
+    hit = _LIVE_FOR_CACHE.get(mid)
+    if hit and (hit[1] or {}).get("room_id"):
+        return str(hit[1]["room_id"])
+    for _r, _v in list(_LIVE_INFO_CACHE.items()):
+        if str((_v[1] or {}).get("uid") or "") == mid:
+            r = str((_v[1] or {}).get("room_id") or "")
+            if r.isdigit():
+                return r
+    st = find_station(mid)
+    if st and str(st.get("room") or "").isdigit():
+        return str(st["room"])
+    try:
+        with FOLLOW_LOCK:
+            for it in (FOLLOW_CACHE.get("list") or []):
+                if str(it.get("mid") or "") == mid and str(it.get("room") or "").isdigit():
+                    return str(it["room"])
+    except Exception:
+        pass
+    return ""
+
+
 def fetch_live_for(mid):
     """按 uid 查开播状态。mid 是字符串/数字都行 —— 监控室「关注的直播」用的就是它。
 
@@ -11381,22 +11681,42 @@ def fetch_live_for(mid):
     不挑 Referer、不需要 wbi 签名、也不依赖登录态，字段里直接带
     live_status / 标题 / 分区 / 封面。
 
-    实测被排除的几条路：get_info 要先知道真实房间号且给的是另一个号；
-    space/wbi/acc/info 无签名时风控 -352；空间投稿类接口 -799 限流。
+    ⚠️ 这个接口是**412 最先命中的那个**（它被监控室每 15 秒按格批量打），
+       而同一 IP 下 `room/v1/Room/get_info` 往往仍然正常 —— 实测 2026-12-09：
+       get_status_info_by_uids 返回 412 时，get_info 同房间 code=0 正常。
+       所以这里失败**不再直接抛**，先按 uid 找到房间号、改走 get_info。
+       以前直接抛 → 上层把它当「查不到状态」→ 注册表格子显示未开播 / 黑屏，
+       这就是「监控室大部分板块用不了」的直接来源。
     """
     mid = str(mid)
-    # ⚠️ **必须 fallback_anon**：这个接口本来就不需要登录态。
-    #    不传的话，直播域一旦进入冷却（密集请求也会打到它）就会直接抛异常，
-    #    上层把它当成「未开播」→ 前端不接管播放器 → 黑屏。
-    #    而监控室能播正是因为取流那边传了 fallback_anon（冷却期改匿名重试）。
-    d = bili_get("https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
-                 "?uids[]=%s" % urllib.parse.quote(mid), "https://live.bilibili.com/",
-                 fallback_anon=True)
-    if d.get("code") != 0:
-        raise RuntimeError("开播接口 code=%s %s" % (d.get("code"), d.get("message")))
-    info = ((d.get("data") or {}).get(mid)) or {}
-    if not info:
-        raise RuntimeError("开播接口未返回该 uid 的数据")
+    prev = (_LIVE_FOR_CACHE.get(mid) or (0, {}))[1] or {}
+    try:
+        # ⚠️ **必须 fallback_anon**：这个接口本来就不需要登录态。
+        d = bili_get("https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
+                     "?uids[]=%s" % urllib.parse.quote(mid), "https://live.bilibili.com/",
+                     fallback_anon=True)
+        if d.get("code") != 0:
+            raise RuntimeError("开播接口 code=%s %s" % (d.get("code"), d.get("message")))
+        info = ((d.get("data") or {}).get(mid)) or {}
+        if not info:
+            raise RuntimeError("开播接口未返回该 uid 的数据")
+    except Exception:
+        room = _room_for_mid(mid)
+        if not room:
+            raise
+        meta = _live_room_info(room)          # 另一条接口：被限流时它通常还活着
+        out = {"living": bool(meta["living"]), "mid": mid,
+               "room_id": meta["room_id"] or room,
+               "url": "https://live.bilibili.com/%s" % (meta["room_id"] or room),
+               "uname": prev.get("uname") or "", "face": prev.get("face") or "",
+               "title": meta["title"], "area": meta["area"],
+               "parent_area": prev.get("parent_area") or "",
+               "online": meta["online"],
+               "cover": meta["cover"] or prev.get("cover") or "",
+               "start": meta["start"]}
+        if meta.get("stale"):
+            out["stale"] = True
+        return out
 
     room = str(info.get("room_id") or "")
     if mid == cur_mid():
@@ -11443,6 +11763,10 @@ def fetch_live():
     return fetch_live_for(cur_mid())
 
 
+BOARD_TTL = 12.0               # 「主播状态」快照有效期（秒）
+BOARD_REFRESH_GAP = 5.0        # 手动刷新的最小间隔（秒）
+
+
 def api_status_board(refresh=False):
     """右下角「主播状态」弹窗的数据源。
 
@@ -11463,6 +11787,18 @@ def api_status_board(refresh=False):
     with STATUS_LOCK:
         bucket = STATUS_CACHE.setdefault(sid, {"at": 0.0, "data": None})
         hit = bucket["data"]
+        age = time.time() - float(bucket["at"] or 0)
+    # 15 秒轮询 + 「打开面板就现取」会让同一份快照被反复问接口，正是 412 的来源：
+    #   · 非强制请求 12 秒内直接复用 —— 15 秒轮询下等于「一轮一个接口调用」，
+    #     多个窗口/两个标签页也会合并成一次；
+    #   · 强制刷新（点「刷新」/展开面板）5 秒内也只给上一次的结果，
+    #     连点按钮不会变成连点 B 站。
+    if hit and (age < BOARD_TTL or (refresh and age < BOARD_REFRESH_GAP)):
+        cached = dict(hit)
+        cached["cached"] = True
+        if refresh and age >= BOARD_TTL:
+            cached["throttled"] = True
+        return 200, cached
 
     # ① 优先用 WS 推来的状态（一次 HTTP 都不发）；不新鲜才回退到接口
     ws = None if refresh else live_ws_hit()
